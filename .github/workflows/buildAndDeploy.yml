@@ -1,0 +1,12 @@
+# Upstream Google Play / itch.io / AUR deploy workflow (manual-only on forks without upstream secrets)
+name: Deploy
+
+on:
+  workflow_dispatch:
+
+jobs:
+  skip-without-upstream-secrets:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Info
+        run: echo "Use the 'Build Multiplatform' workflow to build and publish APK and Desktop JAR artifacts."
