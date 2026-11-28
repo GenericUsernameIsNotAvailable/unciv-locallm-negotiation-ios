@@ -32,7 +32,7 @@ class LocalModTransferServer(
         private const val maxFailedCodes = 5
         private const val maxHeaderBytes = 16 * 1024
 
-        private val uploadPage = """<!doctype html>
+        private const val uploadPage = """<!doctype html>
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Unciv Mod Transfer</title>
 <h1>Send a Mod to Unciv</h1>

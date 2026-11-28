@@ -159,7 +159,7 @@ android/assets/scenarios/
 lasterror.txt
 GameSettings.json
 ModListCache.json
-fonts/
+/fonts/
 maps/
 mods/
 MultiplayerGames/
@@ -194,7 +194,6 @@ detekt/reports.html
 /buildSrc/.kotlin/sessions/*
 /.claude/
 /.workbuddy/
-docs/Developers/
 
 # Local iOS simulator notes
 /ios/IOS_SIMULATOR_BUGS.md
