@@ -73,7 +73,8 @@ abstract class BaseScreen(private val useFullScreenLayout: Boolean = false) : Sc
     // any uncaught throwable, including ones raised during early startup - so it must be excluded
     // too, or toLabel() here would throw UninitializedPropertyAccessException inside the crash
     // handler itself, turning a handled crash into a crash loop.
-    private val fpsLabel: Label? = if (this !is GameStartScreen && this !is CrashScreen) "".toLabel() else null
+    private val fpsLabel: Label? =
+        if (this !is GameStartScreen && this !is CrashScreen && isSkinInitialized()) "".toLabel() else null
     private val fpsLabelContainer: Table? = fpsLabel?.let {
         Table().apply {
             background = ImageGetter.getWhiteDotDrawable().tint(Color(0f, 0f, 0.4f, 1f))
@@ -214,6 +215,7 @@ abstract class BaseScreen(private val useFullScreenLayout: Boolean = false) : Sc
         private val glProfiler by lazy { GLProfiler(Gdx.graphics) }
 
         lateinit var skin: Skin
+        internal fun isSkinInitialized() = ::skin.isInitialized
         lateinit var skinStrings: SkinStrings
 
         fun setSkin() {

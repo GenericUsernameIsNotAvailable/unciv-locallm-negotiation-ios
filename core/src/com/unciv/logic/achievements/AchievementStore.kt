@@ -28,7 +28,7 @@ class AchievementStore(private val directory: File) {
             it.write(json().toJson(next).toByteArray(Charsets.UTF_8))
             it.fd.sync()
         }
-        if (!stagingFile.renameTo(pendingFile)) throw IOException("Cannot persist pending achievements")
+        if (!replaceFile(stagingFile, pendingFile)) throw IOException("Cannot persist pending achievements")
         recover()
         return next.clone()
     }
@@ -37,7 +37,12 @@ class AchievementStore(private val directory: File) {
         if (!pendingFile.exists()) return
         // Validate before replacing the only committed copy. Keep corrupt evidence for recovery.
         read(pendingFile)
-        if (!pendingFile.renameTo(profileFile)) throw IOException("Cannot commit pending achievements")
+        if (!replaceFile(pendingFile, profileFile)) throw IOException("Cannot commit pending achievements")
+    }
+
+    private fun replaceFile(source: File, target: File): Boolean {
+        if (source.renameTo(target)) return true
+        return target.exists() && target.delete() && source.renameTo(target)
     }
 
     private fun read(file: File): AchievementProfile = try {

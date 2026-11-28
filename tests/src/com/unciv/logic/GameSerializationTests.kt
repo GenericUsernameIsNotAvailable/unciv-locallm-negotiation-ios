@@ -147,13 +147,18 @@ class GameSerializationTests {
 
     @Test
     fun uncompressedSaveWritesDirectlyToFile() {
-        UncivFiles.saveZipped = false
-        val saveFile = WriterOnlyFileHandle()
+        val tempFile = File.createTempFile("unciv-writer-only-", ".json")
+        try {
+            UncivFiles.saveZipped = false
+            val saveFile = WriterOnlyFileHandle(tempFile)
 
-        UncivGame.Current.files.saveGame(game, saveFile)
-        val loadedGame = UncivFiles.gameInfoFromString(saveFile.output.toString())
+            UncivGame.Current.files.saveGame(game, saveFile)
+            val loadedGame = UncivFiles.gameInfoFromString(tempFile.readText())
 
-        Assert.assertEquals(game.gameId, loadedGame.gameId)
+            Assert.assertEquals(game.gameId, loadedGame.gameId)
+        } finally {
+            tempFile.delete()
+        }
     }
 
     @Test
@@ -221,10 +226,8 @@ class GameSerializationTests {
         settingsBackup.save()
     }
 
-    private class WriterOnlyFileHandle : FileHandle("writer-only") {
-        val output = StringWriter()
-
-        override fun writer(append: Boolean, charset: String): Writer = output
+    private class WriterOnlyFileHandle(file: File) : FileHandle(file) {
+        override fun sibling(name: String): FileHandle = WriterOnlyFileHandle(super.sibling(name).file())
 
         override fun writeString(string: String, append: Boolean, charset: String) {
             throw AssertionError("Uncompressed saves must not allocate a complete JSON string")

@@ -1,6 +1,7 @@
 package com.unciv.logic.files
 
 import com.badlogic.gdx.files.FileHandle
+import java.io.IOException
 
 /** Same-directory publication. Callers keep the slot lock through their save/snapshot transaction. */
 object SaveFileWriter {
@@ -8,6 +9,7 @@ object SaveFileWriter {
     private const val BACKUP_SUFFIX = ".unciv-backup"
 
     fun write(file: FileHandle, writeTemporary: (FileHandle) -> Unit) = SaveFileLocks.withLock(file) {
+        if (file.file().isDirectory) throw IOException("Cannot overwrite directory: \${file.path()}")
         recover(file)
         val temporary = file.sibling(".${file.name()}$TEMP_SUFFIX")
         val backup = file.sibling(".${file.name()}$BACKUP_SUFFIX")

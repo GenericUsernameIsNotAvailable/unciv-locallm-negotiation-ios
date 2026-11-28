@@ -37,7 +37,10 @@ class AchievementService(private val directory: File, private val changed: () ->
         if (!directory.isDirectory && !directory.mkdirs()) throw IOException("Cannot create achievement directory")
         val temporary = File(directory, "last-account.tmp")
         FileOutputStream(temporary).use { it.write(key.toByteArray(Charsets.UTF_8)); it.fd.sync() }
-        if (!temporary.renameTo(File(directory, "last-account"))) throw IOException("Cannot persist achievement account")
+        val lastAccount = File(directory, "last-account")
+        val renamed = temporary.renameTo(lastAccount) ||
+            (lastAccount.exists() && lastAccount.delete() && temporary.renameTo(lastAccount))
+        if (!renamed) throw IOException("Cannot persist achievement account")
         accountKey = key
         profile = next
         changed()
