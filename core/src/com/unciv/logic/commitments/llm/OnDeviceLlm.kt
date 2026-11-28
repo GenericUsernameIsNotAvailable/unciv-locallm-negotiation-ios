@@ -132,25 +132,20 @@ class OnDeviceModelManager(private val modelsDirProvider: () -> File) {
         val target = File(dir, spec.fileName)
         val part = File(dir, "${spec.fileName}.part")
         part.parentFile?.mkdirs()
-        val connection = try {
-            URI(spec.downloadUrl).toURL().openConnection() as HttpURLConnection
-        } catch (e: Exception) {
-            throw LlmException("Invalid model download URL '${spec.downloadUrl}'", e)
-        }
+        var connection: HttpURLConnection? = null
         try {
-            connection.connectTimeout = 15_000
-            connection.readTimeout = 60_000
-            connection.instanceFollowRedirects = true
-            val status = connection.responseCode
+            val conn = openWithRedirects(spec.downloadUrl)
+            connection = conn
+            val status = conn.responseCode
             if (status !in 200..299) {
                 throw LlmException("Model download failed with HTTP $status")
             }
-            val totalBytes = connection.getHeaderField("Content-Length")?.toLongOrNull() ?: connection.contentLength.toLong()
+            val totalBytes = conn.getHeaderField("Content-Length")?.toLongOrNull() ?: conn.contentLength.toLong()
             val totalMb = if (totalBytes > 0) (totalBytes / (1024 * 1024)).toInt() else spec.approxSizeMb
             var downloadedBytes = 0L
             var lastReportedMb = -1
 
-            connection.inputStream.use { input ->
+            conn.inputStream.use { input ->
                 FileOutputStream(part).use { output ->
                     val buffer = ByteArray(64 * 1024)
                     while (true) {
@@ -174,11 +169,48 @@ class OnDeviceModelManager(private val modelsDirProvider: () -> File) {
         } catch (e: IOException) {
             throw LlmException("Model download interrupted: ${e.message}", e)
         } finally {
-            connection.disconnect()
+            connection?.disconnect()
         }
     }
 
+    private fun openWithRedirects(initialUrl: String): HttpURLConnection {
+        var currentUrl = initialUrl
+        repeat(8) {
+            val conn = try {
+                URI(currentUrl).toURL().openConnection() as HttpURLConnection
+            } catch (e: Exception) {
+                throw LlmException("Invalid model download URL '$currentUrl'", e)
+            }
+            conn.connectTimeout = 15_000
+            conn.readTimeout = 60_000
+            conn.instanceFollowRedirects = false
+            conn.setRequestProperty("User-Agent", "Unciv-LLM/1.0")
+            val status = try {
+                conn.responseCode
+            } catch (e: Throwable) {
+                conn.disconnect()
+                throw e
+            }
+            if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
+                val location = conn.getHeaderField("Location")
+                conn.disconnect()
+                if (location.isNullOrBlank()) {
+                    throw LlmException("Model download redirect (HTTP $status) had no Location header")
+                }
+                currentUrl = if (location.startsWith("http://") || location.startsWith("https://")) {
+                    location
+                } else {
+                    URI(currentUrl).resolve(location).toString()
+                }
+            } else {
+                return conn
+            }
+        }
+        throw LlmException("Too many redirects while downloading '$initialUrl'")
+    }
+
     private fun downloadStandaloneLlamaServerIfDesktop() {
+        if (JniLlamaCppBridge.isNativeLibraryAvailable) return
         val os = System.getProperty("os.name").orEmpty().lowercase(Locale.ROOT)
         val arch = System.getProperty("os.arch").orEmpty().lowercase(Locale.ROOT)
         val zipUrl = when {

@@ -38,9 +38,15 @@
         <pattern>com.badlogic.gdx.scenes.scene2d.ui.**</pattern>
         <pattern>com.android.org.conscrypt.**</pattern>
         <pattern>kotlinx.serialization.**</pattern>
+        <pattern>org.apache.harmony.security.provider.crypto.**</pattern>
         <pattern>com.unciv.logic.**</pattern>
         <pattern>com.unciv.models.**</pattern>
-        <pattern>org.apache.harmony.security.provider.crypto.**</pattern>
+        <pattern>com.android.okhttp.**</pattern>
+        <pattern>com.android.org.bouncycastle.**</pattern>
+        <pattern>org.apache.harmony.security.**</pattern>
+        <pattern>libcore.net.url.**</pattern>
+        <pattern>javax.net.ssl.**</pattern>
+        <pattern>com.unciv.json.**</pattern>
     </forceLinkClasses>
     <libs>
         <lib>libs/libunciv_llama.a</lib>

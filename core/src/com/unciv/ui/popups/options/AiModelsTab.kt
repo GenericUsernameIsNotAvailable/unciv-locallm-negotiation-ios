@@ -70,11 +70,11 @@ internal class AiModelsTab(
                             }
                             LlmSettings.modelOverride = spec.ollamaTag
                             launchOnGLThread { rebuildContent() }
-                        } catch (e: Exception) {
+                        } catch (e: Throwable) {
                             launchOnGLThread {
                                 enable()
                                 setText("Retry Download (${spec.approxSizeMb} MB)")
-                                statusLabel.setText("Download failed: ${e.message}")
+                                statusLabel.setText("Download failed: ${e.message ?: e.javaClass.simpleName}")
                             }
                         }
                     }
