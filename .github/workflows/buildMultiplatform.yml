@@ -152,7 +152,7 @@ jobs:
 
       - name: Package unsigned IPA (for AltStore / SideStore / Sideloadly)
         run: |
-          APP_DIR=$(find ios/build -path '*.xcarchive/Products/Applications/*.app' -maxdepth 6 | head -n 1)
+          APP_DIR=$(find ios/build -type d -name '*.app' | head -n 1)
           echo "Found app bundle: $APP_DIR"
           test -d "$APP_DIR"
           rm -rf /tmp/ipa-stage
