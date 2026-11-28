@@ -105,8 +105,6 @@ internal object NationSheets {
         if (protectedCityStates.isNotEmpty()) add(Topic.Diplomacy, "You protect the city-states ${names(protectedCityStates)}.")
 
         // ---- Goals: what the AI itself is working towards
-        ai.getPreferredVictoryTypes().filter { it != Constants.neutralVictoryType }
-            .forEach { add(Topic.Goals, "You are working towards a $it victory.", core = true) }
         val research: String? = ai.tech.currentTechnologyName()
         if (!research.isNullOrBlank()) add(Topic.Goals, "You are currently researching ${research.tr(hideIcons = true)}.", core = true)
 

@@ -10,15 +10,27 @@
 #include <thread>
 #include <vector>
 #include "llama.h"
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#include <sys/sysctl.h>
+#endif
 
 struct UncivLlamaHolder {
     llama_model* model = nullptr;
     llama_context* ctx = nullptr;
     int contextSize = 2048;
     int nThreads = 6;
+    std::vector<llama_token> lastTokens;
 };
 
 static int computeOptimalThreads() {
+#ifdef __APPLE__
+    int pcores = 0;
+    size_t psize = sizeof(pcores);
+    if (sysctlbyname("hw.perflevel0.physicalcpu", &pcores, &psize, nullptr, 0) == 0 && pcores > 0) {
+        return std::min(std::max(pcores, 2), 6);
+    }
+#endif
     unsigned int hw = std::thread::hardware_concurrency();
     if (hw >= 8) return 6;
     if (hw >= 4) return static_cast<int>(hw);
@@ -102,7 +114,11 @@ Java_com_unciv_logic_commitments_llm_JniLlamaCppBridge_nativeLoadModel(
     llama_context_params cparams = llama_context_default_params();
     cparams.n_ctx = ctxLen;
     cparams.n_batch = ctxLen;
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    cparams.n_ubatch = 256;
+#else
     cparams.n_ubatch = 512;
+#endif
     cparams.n_threads = threads;
     cparams.n_threads_batch = threads;
 
@@ -156,10 +172,22 @@ Java_com_unciv_logic_commitments_llm_JniLlamaCppBridge_nativeGenerate(
 
     llama_context* ctx = holder->ctx;
     llama_memory_t mem = llama_get_memory(ctx);
-    llama_memory_clear(mem, true);
+    size_t nCommon = 0;
+    while (nCommon < holder->lastTokens.size() && nCommon + 1 < tokens.size() && holder->lastTokens[nCommon] == tokens[nCommon]) {
+        ++nCommon;
+    }
+    if (nCommon > 0) {
+        if (!llama_memory_seq_rm(mem, 0, static_cast<llama_pos>(nCommon), -1)) {
+            llama_memory_clear(mem, true);
+            nCommon = 0;
+        }
+    } else {
+        llama_memory_clear(mem, true);
+    }
 
-    llama_batch fullBatch = llama_batch_get_one(tokens.data(), static_cast<int32_t>(tokens.size()));
+    llama_batch fullBatch = llama_batch_get_one(tokens.data() + nCommon, static_cast<int32_t>(tokens.size() - nCommon));
     if (llama_decode(ctx, fullBatch) != 0) {
+        holder->lastTokens.clear();
         return env->NewStringUTF("");
     }
 
@@ -197,6 +225,11 @@ Java_com_unciv_logic_commitments_llm_JniLlamaCppBridge_nativeGenerate(
     }
 
     llama_sampler_free(smpl);
+    if (llama_memory_seq_rm(mem, 0, static_cast<llama_pos>(tokens.size()), -1)) {
+        holder->lastTokens = tokens;
+    } else {
+        holder->lastTokens.clear();
+    }
     std::string cleaned = stripChannelBlocks(out);
     return env->NewStringUTF(cleaned.c_str());
 }
