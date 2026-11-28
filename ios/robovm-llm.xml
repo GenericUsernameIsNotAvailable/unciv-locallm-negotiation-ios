@@ -38,6 +38,8 @@
         <pattern>com.badlogic.gdx.scenes.scene2d.ui.**</pattern>
         <pattern>com.android.org.conscrypt.**</pattern>
         <pattern>kotlinx.serialization.**</pattern>
+        <pattern>com.unciv.logic.**</pattern>
+        <pattern>com.unciv.models.**</pattern>
         <pattern>org.apache.harmony.security.provider.crypto.**</pattern>
     </forceLinkClasses>
     <libs>
