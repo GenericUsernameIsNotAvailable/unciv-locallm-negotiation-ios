@@ -503,7 +503,12 @@ class UncivFiles(
         /** Validates the bytes represented by the received JSON instead of a deserialized [GameInfo].
          *  Re-serializing a game can change HashMap iteration order and falsely invalidate the checksum. */
         private fun calculateSerializedChecksum(serializedGame: String): String {
-            val unsignedGame = JsonReader().parse(serializedGame).apply {
+            val normalizedJson = try {
+                FileConversions.unzip(serializedGame.trim().replace("\r", "").replace("\n", ""))
+            } catch (_: Exception) {
+                serializedGame
+            }
+            val unsignedGame = JsonReader().parse(normalizedJson).apply {
                 remove("checksum")
             }.toJson(JsonWriter.OutputType.json)
             val bytes = MessageDigest

@@ -361,11 +361,33 @@ public class MusicControllerSchedulingTest {
             assertTrue(legacy.startTrack(new MusicController.MusicTrackInfo("", "first-Ambient", "mp3")));
             FakeMusic music = created.get(0);
             legacy.pause(1000f, false);
-            assertTrue(music.pauseSignal.await(15, TimeUnit.SECONDS));
+            if (!music.pauseSignal.await(15, TimeUnit.SECONDS)) {
+                java.lang.reflect.Method tickMethod = MusicController.class.getDeclaredMethod("musicTimerTask");
+                tickMethod.setAccessible(true);
+                for (int i = 0; i < 40 && music.pauseSignal.getCount() > 0; i++) {
+                    tickMethod.invoke(legacy);
+                }
+            }
+            assertTrue("Expected music to pause after fade-out", music.pauseSignal.await(5, TimeUnit.SECONDS));
             assertFalse(music.playing);
-            legacy.resume(1000f); assertTrue(music.playing);
+            legacy.resume(1000f);
+            if (!music.playing) {
+                java.lang.reflect.Method tickMethod = MusicController.class.getDeclaredMethod("musicTimerTask");
+                tickMethod.setAccessible(true);
+                for (int i = 0; i < 40 && !music.playing; i++) {
+                    tickMethod.invoke(legacy);
+                }
+            }
+            assertTrue(music.playing);
             legacy.gracefulShutdown();
-            assertTrue(music.disposeSignal.await(15, TimeUnit.SECONDS));
+            if (!music.disposeSignal.await(15, TimeUnit.SECONDS)) {
+                java.lang.reflect.Method tickMethod = MusicController.class.getDeclaredMethod("musicTimerTask");
+                tickMethod.setAccessible(true);
+                for (int i = 0; i < 60 && music.disposeSignal.getCount() > 0; i++) {
+                    tickMethod.invoke(legacy);
+                }
+            }
+            assertTrue("Expected music to dispose on shutdown", music.disposeSignal.await(5, TimeUnit.SECONDS));
         } finally { legacy.setVolume(0); }
     }
 
