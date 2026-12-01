@@ -4,39 +4,46 @@ import com.unciv.logic.civilization.Civilization
 import com.unciv.logic.civilization.diplomacy.DiplomacyManager
 import com.unciv.logic.civilization.diplomacy.DiplomaticModifiers
 import com.unciv.logic.commitments.DealDraft
+import com.unciv.logic.commitments.roboHash
+import com.unciv.logic.commitments.llm.BackgroundLlmRunner
 import com.unciv.logic.commitments.llm.ChatSession
+import com.unciv.logic.commitments.llm.ChatSnapshotCodec
 import com.unciv.logic.commitments.llm.ClassicTradeDraft
+import com.unciv.logic.commitments.llm.JniLlamaCppBridge
 import com.unciv.logic.commitments.llm.LeaderProfile
 import com.unciv.logic.commitments.llm.LlmBackend
-import com.unciv.logic.commitments.llm.PersonalityDescriber
 import com.unciv.logic.commitments.llm.LlmEndpoint
-import com.unciv.logic.commitments.llm.ChatSnapshotCodec
+import com.unciv.logic.commitments.llm.LlmRequest
+import com.unciv.logic.commitments.llm.LlmResponse
 import com.unciv.logic.commitments.llm.ManipulationTracker
-import com.unciv.logic.commitments.llm.SavedLeaderChat
-import com.unciv.logic.commitments.llm.BackgroundLlmRunner
-import com.unciv.logic.commitments.llm.JniLlamaCppBridge
-import com.unciv.logic.commitments.llm.OpenAiCompatibleBackend
 import com.unciv.logic.commitments.llm.MobileModelSpec
 import com.unciv.logic.commitments.llm.NativeLlmBridge
 import com.unciv.logic.commitments.llm.OnDeviceLlmBackend
 import com.unciv.logic.commitments.llm.OnDeviceModelManager
-import com.unciv.logic.commitments.llm.SwitchableBackend
-import java.io.File
+import com.unciv.logic.commitments.llm.OpenAiCompatibleBackend
+import com.unciv.logic.commitments.llm.PersuasionEngine
+import com.unciv.logic.commitments.llm.PersonalityDescriber
+import com.unciv.logic.commitments.llm.SavedLeaderChat
 import com.unciv.models.ruleset.nation.Nation
 import com.unciv.models.ruleset.nation.PersonalityValue
 import com.unciv.models.translations.tr
 import com.unciv.ui.screens.victoryscreen.RankingType
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.util.Properties
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
 
-/** Turns a leader's real game state into the plain data the chat code works with. */
 internal object LeaderProfiles {
-    private const val STRONG_TRAIT = 7f // personality values run 0..10, 5 is neutral
-
+    private const val STRONG_TRAIT = 7f
     private const val MAX_REASONS = 4
     private const val MAX_ENEMIES = 3
+    private const val MAX_THIRD_PARTY = 4
 
-    fun of(ai: Civilization, human: Civilization): LeaderProfile {
+    fun of(ai: Civilization, human: Civilization, playerText: String = ""): LeaderProfile {
         val personality = ai.getPersonality()
+        val personalityMap = PersonalityValue.entries.associate { it.name to personality[it] }
         val traits = PersonalityValue.entries
             .filter { personality[it] >= STRONG_TRAIT }
             .map { it.description.lowercase() }
@@ -47,31 +54,174 @@ internal object LeaderProfiles {
         val diplomacy = ai.getDiplomacyManager(human)
         val relationship = diplomacy?.relationshipLevel()?.name ?: "Neutral"
         val atWar = ai.isAtWarWith(human)
+        val pairKey = "${ai.civID}>${human.civID}"
+        val history = buildHistory(ai, human, pairKey)
+        val hasRecentWarOrTension = atWar ||
+            (diplomacy?.turnsToPeaceTreaty() ?: 0) > 0 ||
+            relationship == "Enemy" ||
+            relationship == "Unforgivable" ||
+            history.any { it.contains("war", ignoreCase = true) || it.contains("betray", ignoreCase = true) }
+
+        val leaderName = ai.nation.leaderName.ifBlank { ai.civName }
         return LeaderProfile(
-            leaderName = ai.nation.leaderName,
+            leaderName = leaderName,
             nationName = ai.civName,
             traits = traits,
             relationship = relationship,
             atWar = atWar,
             giftCredit = diplomacy?.getGoldGifts()?.coerceAtLeast(0) ?: 0,
             strength = LeaderProfile.describeStrength(
-                ai.getStatForRanking(RankingType.Force).toFloat(), human.getStatForRanking(RankingType.Force).toFloat()
+                ai.getStatForRanking(RankingType.Force).toFloat(),
+                human.getStatForRanking(RankingType.Force).toFloat()
             ),
             voiceSamples = voiceSamples(ai.nation, hostile = atWar || relationship == "Enemy" || relationship == "Unforgivable"),
             background = LeaderProfile.backgroundFromIntro(ai.nation.startIntroPart1.tr(hideIcons = true)),
-            temperament = PersonalityDescriber.describe(PersonalityValue.entries.associate { it.name to personality[it] }),
+            temperament = PersonalityDescriber.describe(personalityMap),
             reasons = reasons(diplomacy),
             situation = LeaderProfile.describeSituation(atWar, enemiesKnownTo(ai, human)),
             sheet = NationSheets.of(ai, human),
             playerLeaderName = human.nation.leaderName.ifBlank { human.civName }.tr(hideIcons = true),
-            playerNationName = human.civName.tr(hideIcons = true)
+            playerNationName = human.civName.tr(hideIcons = true),
+            voiceStyle = describeVoiceStyle(personalityMap, relationship, atWar, hasRecentWarOrTension),
+            history = history,
+            thirdPartyOpinions = buildThirdPartyOpinions(ai, human, playerText),
+            isDeceitful = personality[PersonalityValue.Loyal] <= 3f && !atWar,
+            ponderingLines = buildPonderingLines(leaderName, ai.civName, relationship, atWar)
         )
     }
 
-    /**
-     * Why the leader feels as it does: the game's own opinion modifiers, strongest first. Their texts are already
-     * written in the leader's voice ("You declared war on us!", "We appreciate your gifts"), as the diplomacy screen shows.
-     */
+    fun describeVoiceStyle(
+        personality: Map<String, Float>,
+        relationship: String,
+        atWar: Boolean,
+        hasRecentWarOrTension: Boolean
+    ): String {
+        val declareWar = personality["DeclareWar"] ?: 5f
+        val aggressive = personality["Aggressive"] ?: declareWar
+        val commerce = personality["Commerce"] ?: personality["Gold"] ?: 5f
+        val diplomacy = personality["Diplomacy"] ?: 5f
+        val faith = personality["Faith"] ?: 5f
+        val science = personality["Science"] ?: 5f
+        val culture = personality["Culture"] ?: 5f
+        val loyal = personality["Loyal"] ?: 5f
+
+        val base = when {
+            declareWar >= 7f || aggressive >= 7f ->
+                "Fierce, blunt, and commanding; speak like a seasoned warlord who respects strength over flattery."
+            commerce >= 7f || diplomacy >= 7f ->
+                "Courtly, shrewd, and composed; weigh every word like a sovereign guarding crown and purse."
+            faith >= 7f ->
+                "Solemn, devout, and resonant; frame statecraft through conviction and providence."
+            science >= 7f ->
+                "Dry, incisive, and calculating; favour sharp observation over empty pomp."
+            culture >= 7f ->
+                "Regal, eloquent, and proud of your people's renown; carry yourself with aristocratic poise."
+            loyal <= 3f ->
+                "Smooth, guarded, and opportunistic; keep your true hand hidden behind polite composure."
+            else ->
+                "Dignified, direct, and grounded in practical statecraft."
+        }
+        val modifier = when {
+            atWar -> " Keep your edge razor-sharp — you are speaking to a wartime foe."
+            hasRecentWarOrTension -> " Let icy restraint and hard memory of past conflict colour your tone."
+            relationship == "Ally" || relationship == "Friend" -> " Allow genuine warmth and candour between trusted rulers."
+            relationship == "Afraid" -> " Speak with taut caution, mindful of their power."
+            else -> ""
+        }
+        return base + modifier
+    }
+
+    fun buildHistory(ai: Civilization, human: Civilization, pairKey: String): List<String> = buildList {
+        addAll(ChatStore.chronicleFor(pairKey))
+        val diplo = ai.getDiplomacyManager(human)
+        val peaceTurns = diplo?.turnsToPeaceTreaty() ?: 0
+        if (peaceTurns > 0 && none { it.contains("peace treaty", ignoreCase = true) }) {
+            add("You and ${human.civName} signed a peace treaty that still has $peaceTurns turns remaining.")
+        }
+        val capturedFromAi = human.cities.filter { it.foundingCivObject == ai }.map { it.name.tr(hideIcons = true) }
+        if (capturedFromAi.isNotEmpty()) {
+            add("${human.civName} currently holds your former city of ${capturedFromAi.first()}.")
+        }
+        val capturedFromHuman = ai.cities.filter { it.foundingCivObject == human }.map { it.name.tr(hideIcons = true) }
+        if (capturedFromHuman.isNotEmpty()) {
+            add("You currently hold ${capturedFromHuman.first()}, once founded by ${human.civName}.")
+        }
+        val defeatedKnown = ai.gameInfo.civilizations
+            .filter { it.isMajorCiv() && it.isDefeated() && (ai.knows(it) || human.knows(it)) }
+            .take(2)
+            .map { it.civName }
+        if (defeatedKnown.isNotEmpty()) {
+            add("Fallen empires in this world: ${defeatedKnown.joinToString(", ")}.")
+        }
+    }.distinct().takeLast(ChatSnapshotCodec.MAX_CHRONICLE_ENTRIES_PER_PAIR)
+
+    fun buildThirdPartyOpinions(ai: Civilization, human: Civilization, playerText: String): List<String> {
+        val otherMajors = ai.gameInfo.civilizations.filter { it.isMajorCiv() && it != ai && it != human }
+        if (otherMajors.isEmpty()) return emptyList()
+
+        val lowerInput = playerText.lowercase()
+        val mentioned = if (lowerInput.isBlank()) emptyList() else otherMajors.filter { civ ->
+            lowerInput.contains(civ.civName.lowercase()) ||
+                (civ.nation.leaderName.length >= 4 && lowerInput.contains(civ.nation.leaderName.lowercase()))
+        }
+
+        val lines = ArrayList<String>()
+        val includedIds = HashSet<String>()
+
+        for (civ in mentioned) {
+            includedIds += civ.civID
+            lines += describeThirdPartyStanding(ai, civ)
+        }
+
+        val mutual = otherMajors.filter { it.civID !in includedIds && !it.isDefeated() && ai.knows(it) && human.knows(it) }
+        for (civ in mutual) {
+            if (lines.size >= MAX_THIRD_PARTY) break
+            includedIds += civ.civID
+            lines += describeThirdPartyStanding(ai, civ)
+        }
+        return lines
+    }
+
+    private fun describeThirdPartyStanding(ai: Civilization, other: Civilization): String {
+        if (!ai.knows(other)) {
+            return "You have never met ${other.civName} (${other.nation.leaderName}) and know nothing of them."
+        }
+        if (other.isDefeated()) {
+            return "${other.civName} (${other.nation.leaderName}) has already been wiped out."
+        }
+        val diplo = ai.getDiplomacyManager(other)
+        val standing = when {
+            ai.isAtWarWith(other) -> "at war with them"
+            diplo == null -> "neutral towards them"
+            else -> "standing: ${diplo.relationshipLevel().name}"
+        }
+        return "${other.civName} (${other.nation.leaderName}): $standing."
+    }
+
+    fun buildPonderingLines(
+        leaderName: String,
+        nationName: String,
+        relationship: String,
+        atWar: Boolean
+    ): List<String> = when {
+        atWar -> listOf(
+            "$leaderName studies the war map before answering…",
+            "$leaderName narrows their eyes over the dispatch…"
+        )
+        relationship == "Ally" || relationship == "Friend" || relationship == "Favorable" -> listOf(
+            "$leaderName considers your words with a thoughtful nod…",
+            "$leaderName weighs your counsel for $nationName…"
+        )
+        relationship == "Enemy" || relationship == "Unforgivable" || relationship == "Competitor" -> listOf(
+            "$leaderName eyes you coldly before replying…",
+            "$leaderName measures your words with quiet suspicion…"
+        )
+        else -> listOf(
+            "$leaderName pauses to weigh your words…",
+            "$leaderName considers the matter before answering…"
+        )
+    }
+
     private fun reasons(diplomacy: DiplomacyManager?): List<String> =
         diplomacy?.diplomaticModifiers?.entries.orEmpty()
             .sortedByDescending { abs(it.value) }
@@ -81,38 +231,27 @@ internal object LeaderProfiles {
             .map { LeaderProfile.perspectiveReason(it.tr(hideIcons = true)) }
             .take(MAX_REASONS)
 
-    /** The leader's other enemies. Only civs the player knows are named, so nothing hidden leaks. */
     fun enemiesKnownTo(ai: Civilization, human: Civilization): List<String> =
         ai.getCivsAtWarWith().filter { it != human && human.knows(it) }.map { it.civName }.take(MAX_ENEMIES)
 
-    /**
-     * The leader's own lines from the game's nation data, so the model hears how this particular leader speaks
-     * (e.g. Nobunaga's "Oh, it's you..."). Lines with placeholders are skipped.
-     */
     private fun voiceSamples(nation: Nation, hostile: Boolean): List<String> {
         val lines = if (hostile) listOf(nation.hateHello, nation.attacked) else listOf(nation.neutralHello)
         return LeaderProfile.pickVoiceSamples(lines.filter { it.isNotBlank() }.map { it.tr(hideIcons = true) })
-            .filter { it.split(' ').size >= 2 } // skip bare 1-word "Hello." so small models do not copy 1-word replies
+            .filter { it.split(' ').size >= 2 }
     }
 }
 
-/**
- * Where the language model lives. Defaults suit a local Ollama server. Each setting can come from, in order:
- * the console (`negotiation model <name>`), an environment variable set before the game starts, or the default.
- *   UNCIV_LLM_URL   (default http://localhost:11434/v1)
- *   UNCIV_LLM_MODEL (default qwen2.5:1.5b)
- *   UNCIV_LLM_KEY   (optional)
- */
-/**
- * Holds the optional on-device native bridge (registered by AndroidLauncher / iOS launcher) and
- * switches seamlessly between On-Device execution and OpenAI-compatible HTTP server execution (Ollama).
- */
 object PlatformLlm {
-    /** Registered by the mobile launcher when a native JNI/Metal runtime (llama.cpp / LiteRT-LM) is linked. */
     @Volatile var nativeBridge: NativeLlmBridge? = if (JniLlamaCppBridge.isNativeLibraryAvailable) JniLlamaCppBridge else null
-
-    /** Directory where on-device `.gguf` models are stored; set by AndroidLauncher or resolved via Gdx.files. */
     @Volatile var modelsDirectory: File? = null
+    @Volatile var orientationHandler: ((activity: Any?, inChat: Boolean) -> Unit)? = null
+
+    fun applyChatOrientation(inChat: Boolean, activity: Any? = null) {
+        try {
+            orientationHandler?.invoke(activity, inChat)
+        } catch (_: Throwable) {
+        }
+    }
 
     fun resolveModelsDirectory(): File {
         modelsDirectory?.let { dir -> if (dir.exists() || dir.mkdirs()) return dir }
@@ -129,46 +268,110 @@ object PlatformLlm {
     }
 }
 
-internal object LlmSettings {
+object LlmSettings {
     const val DEFAULT_URL = "http://localhost:11434/v1"
-    const val DEFAULT_MODEL = "gemma4:e2b"
+    const val DEFAULT_MODEL = MobileModelSpec.RECOMMENDED_DEFAULT_TAG
+    private const val SETTINGS_FILE_NAME = "llm-settings.properties"
+    private const val PROP_SELECTED_MODEL = "selectedModel"
+    private const val UNLOAD_GRACE_MS = 10_000L
 
-    /** Set from the console or the in-game Model popup; lasts until the game is closed. */
     @Volatile var modelOverride: String? = null
-
-    /** Set from the console or the in-game Model popup so mobile/iPad devices can point to a PC on Wi-Fi. */
     @Volatile var urlOverride: String? = null
-
-    /** Default to "none" so thinking models (like Gemma 4) answer immediately on both desktop and mobile. */
     @Volatile var reasoningEffort: String? = "none"
-
-    /** When true, free-form messages that do not match a fast regex are interpreted semantically by the LLM. */
     @Volatile var semanticParsingEnabled: Boolean = true
-
-    /** When true, StrategicAiDirector guides AI tech choices, city production, and proactive diplomacy. */
     @Volatile var strategicAiEnabled: Boolean = true
-
-    /** When true and a [PlatformLlm.nativeBridge] is available (or forced for testing), uses [OnDeviceLlmBackend]. */
     @Volatile var preferOnDevice: Boolean = true
+    @Volatile var lastAutoDownloadError: String? = null
+
+    @Volatile private var persistedLoaded: Boolean = false
+    private val unloadGeneration = AtomicInteger(0)
+    private val autoDownloadLock = Any()
 
     val modelManager = OnDeviceModelManager { PlatformLlm.resolveModelsDirectory() }
 
     val onDeviceBackend = OnDeviceLlmBackend(
         bridgeProvider = { PlatformLlm.nativeBridge },
         modelManager = modelManager,
-        selectedSpec = { MobileModelSpec.byIdOrDefault(current().model) }
+        selectedSpec = { selectedDefaultSpec() }
     )
 
-    fun current() = LlmEndpoint(
-        baseUrl = urlOverride ?: System.getenv("UNCIV_LLM_URL") ?: DEFAULT_URL,
-        model = modelOverride ?: System.getenv("UNCIV_LLM_MODEL") ?: DEFAULT_MODEL,
-        apiKey = System.getenv("UNCIV_LLM_KEY")
-    )
+    private fun settingsFile(): File = File(PlatformLlm.resolveModelsDirectory(), SETTINGS_FILE_NAME)
+
+    private fun ensurePersistedLoaded() {
+        if (persistedLoaded) return
+        persistedLoaded = true
+        try {
+            val f = settingsFile()
+            if (f.isFile) {
+                val props = Properties()
+                FileInputStream(f).use { props.load(it) }
+                val saved = props.getProperty(PROP_SELECTED_MODEL)?.trim()
+                if (!saved.isNullOrBlank() && modelOverride == null) {
+                    modelOverride = saved
+                }
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun selectModel(modelIdOrTag: String) {
+        persistedLoaded = true
+        val previous = modelOverride
+        modelOverride = modelIdOrTag
+        try {
+            val f = settingsFile()
+            f.parentFile?.mkdirs()
+            val props = Properties()
+            if (f.isFile) {
+                FileInputStream(f).use { props.load(it) }
+            }
+            props.setProperty(PROP_SELECTED_MODEL, modelIdOrTag)
+            FileOutputStream(f).use { props.store(it, "Unciv-LLM On-Device Model Settings") }
+        } catch (_: Throwable) {
+        }
+        if (previous != null && !previous.equals(modelIdOrTag, ignoreCase = true)) {
+            onDiplomacyClosed(immediate = true)
+        }
+    }
+
+    fun selectedDefaultSpec(): MobileModelSpec {
+        ensurePersistedLoaded()
+        val id = modelOverride ?: System.getenv("UNCIV_LLM_MODEL") ?: DEFAULT_MODEL
+        return MobileModelSpec.byIdOrDefault(id, modelManager.customModels())
+    }
+
+    fun current(): LlmEndpoint {
+        ensurePersistedLoaded()
+        return LlmEndpoint(
+            baseUrl = urlOverride ?: System.getenv("UNCIV_LLM_URL") ?: DEFAULT_URL,
+            model = modelOverride ?: System.getenv("UNCIV_LLM_MODEL") ?: DEFAULT_MODEL,
+            apiKey = System.getenv("UNCIV_LLM_KEY")
+        )
+    }
 
     fun isUsingOnDevice(): Boolean = preferOnDevice && PlatformLlm.nativeBridge != null
 
-    /** Starts or verifies the local background neural language model when ChatTable opens. */
+    fun ensureFastestFallbackDownloadedIfNone(
+        onProgress: (downloadedMb: Int, totalMb: Int) -> Unit = { _, _ -> }
+    ): Boolean = synchronized(autoDownloadLock) {
+        if (!isUsingOnDevice()) return false
+        if (modelManager.hasAnyDownloadedModel()) {
+            lastAutoDownloadError = null
+            return false
+        }
+        val fallback = MobileModelSpec.fastestFallback()
+        return try {
+            lastAutoDownloadError = null
+            modelManager.download(fallback, onProgress)
+            true
+        } catch (e: Throwable) {
+            lastAutoDownloadError = e.message ?: e.javaClass.simpleName
+            false
+        }
+    }
+
     fun warmUpBackgroundModel(): String {
+        unloadGeneration.incrementAndGet()
         if (isUsingOnDevice()) {
             try { onDeviceBackend.warmUp() } catch (_: Throwable) {}
             return statusDescription()
@@ -176,70 +379,107 @@ internal object LlmSettings {
         val cfg = current()
         BackgroundLlmRunner.ensureRunning(
             configuredBaseUrl = cfg.baseUrl,
-            spec = MobileModelSpec.byIdOrDefault(cfg.model),
+            spec = selectedDefaultSpec(),
             modelManager = modelManager
         )
         return statusDescription()
     }
 
+    fun prePrefillSystemPrompt(systemPrompt: String) {
+        if (!isUsingOnDevice() || systemPrompt.isBlank()) return
+        unloadGeneration.incrementAndGet()
+        try {
+            onDeviceBackend.prePrefill(systemPrompt)
+        } catch (_: Throwable) {
+        }
+    }
+
     fun statusDescription(): String {
-        val spec = MobileModelSpec.byIdOrDefault(current().model)
-        val downloaded = modelManager.isDownloaded(spec)
+        val preferred = selectedDefaultSpec()
+        val active = onDeviceBackend.resolveActiveSpec()
         val bridge = PlatformLlm.nativeBridge
+        val err = lastAutoDownloadError
         return when {
+            preferOnDevice && bridge != null && active != null -> {
+                val suffix = if (active.id != preferred.id) "fallback — ★ Default: ${preferred.ollamaTag}" else "ready"
+                "On-Device (${bridge.runtimeName}, ${active.ollamaTag}, $suffix)"
+            }
+            preferOnDevice && bridge != null && err != null ->
+                "On-Device (download failed: $err)"
             preferOnDevice && bridge != null ->
-                "On-Device (${bridge.runtimeName}, ${spec.id}, ${if (downloaded) "ready" else "download required"})"
+                "On-Device (${bridge.runtimeName}, ${preferred.ollamaTag}, download required)"
             BackgroundLlmRunner.managedStatusLabel != null ->
                 BackgroundLlmRunner.managedStatusLabel!!
-            downloaded ->
-                "Local GGUF (${spec.id} — auto-starts in background)"
+            active != null ->
+                "Local GGUF (${active.ollamaTag} — auto-starts in background)"
             else ->
                 "Local Model (${current().model} — auto-managed in background)"
         }
     }
 
-    /**
-     * Routes to the in-process native JNI bridge when linked, or automatically ensures the local neural
-     * language model is running in the background (`llama-server` on `.gguf` or `ollama serve`) before generating.
-     */
     fun createBackend(): LlmBackend = object : LlmBackend {
         override val isAvailable: Boolean
             get() = if (isUsingOnDevice()) onDeviceBackend.isAvailable else true
 
-        override fun generate(request: com.unciv.logic.commitments.llm.LlmRequest): com.unciv.logic.commitments.llm.LlmResponse {
+        override fun generate(request: LlmRequest): LlmResponse {
+            unloadGeneration.incrementAndGet()
             if (isUsingOnDevice()) return onDeviceBackend.generate(request)
             val cfg = current()
             val activeUrl = BackgroundLlmRunner.ensureRunning(
                 configuredBaseUrl = cfg.baseUrl,
-                spec = MobileModelSpec.byIdOrDefault(cfg.model),
+                spec = selectedDefaultSpec(),
                 modelManager = modelManager
             )
             return OpenAiCompatibleBackend(activeUrl, cfg.model, cfg.apiKey).generate(request)
         }
     }
 
-    /** Called when DiplomacyScreen closes so background models release their RAM/VRAM back to the game. */
-    fun onDiplomacyClosed() {
-        onDeviceBackend.unload()
-        val cfg = current()
-        BackgroundLlmRunner.stopManagedModelAsync(cfg.baseUrl, cfg.model)
+    @JvmOverloads
+    fun onDiplomacyClosed(immediate: Boolean = false) {
+        val gen = unloadGeneration.incrementAndGet()
+        if (immediate) {
+            onDeviceBackend.unload()
+            val cfg = current()
+            BackgroundLlmRunner.stopManagedModelAsync(cfg.baseUrl, cfg.model)
+            return
+        }
+        Thread {
+            try {
+                Thread.sleep(UNLOAD_GRACE_MS)
+                if (unloadGeneration.get() == gen) {
+                    onDeviceBackend.unload()
+                    val cfg = current()
+                    BackgroundLlmRunner.stopManagedModelAsync(cfg.baseUrl, cfg.model)
+                }
+            } catch (_: Throwable) {
+            }
+        }.apply {
+            name = "Unciv-LLM-Deferred-Unload"
+            isDaemon = true
+            start()
+        }
     }
 }
 
-/**
- * Conversations must outlive GameInfo clones (the game plays each turn on a clone), so they are kept
- * here, per running game, instead of in the NegotiationSystem. Not saved: they are lost when the game is closed.
- */
-internal data class TurnScopedDeal(val draft: DealDraft, val createdTurn: Int)
+internal data class TurnScopedDeal(val draft: DealDraft, val createdTurn: Int) {
+    override fun hashCode(): Int = roboHash(draft, createdTurn)
+}
+
+internal data class TrackedVerbalBluff(val turn: Int, val text: String) {
+    override fun hashCode(): Int = roboHash(turn, text)
+}
 
 internal object ChatStore {
     private var gameId = ""
     private var loadedData = ""
     private val sessions = HashMap<String, ChatSession>()
     private val trackers = HashMap<String, ManipulationTracker>()
+    private val chronicles = HashMap<String, MutableList<String>>()
     private val lastTradeDrafts = HashMap<String, ClassicTradeDraft>()
     private val pendingProactiveDeals = HashMap<String, TurnScopedDeal>()
     private val lastProactiveTurns = HashMap<String, Int>()
+    private val turnPersuasionUsed = HashMap<String, Pair<Int, Float>>()
+    private val verbalBluffs = HashMap<String, TrackedVerbalBluff>()
     private var lastGlobalProactiveTurn: Int = -1000
 
     @Synchronized
@@ -249,12 +489,15 @@ internal object ChatStore {
             this.loadedData = ""
             sessions.clear()
             trackers.clear()
+            chronicles.clear()
             lastTradeDrafts.clear()
             pendingProactiveDeals.clear()
             lastProactiveTurns.clear()
+            turnPersuasionUsed.clear()
+            verbalBluffs.clear()
             lastGlobalProactiveTurn = -1000
         }
-        if (chatData.isNotEmpty() && chatData != loadedData && sessions.isEmpty()) {
+        if (chatData.isNotEmpty() && chatData != loadedData && sessions.isEmpty() && chronicles.isEmpty()) {
             loadedData = chatData
             for (saved in ChatSnapshotCodec.decode(chatData)) {
                 val s = createSession()
@@ -263,6 +506,9 @@ internal object ChatStore {
                 val t = ManipulationTracker()
                 t.restoreFlags(saved.recentFlatteries, saved.recentFlatteryAsks, saved.hostileStrikes)
                 trackers[saved.key] = t
+                if (saved.chronicle.isNotEmpty()) {
+                    chronicles[saved.key] = ArrayList(saved.chronicle.takeLast(ChatSnapshotCodec.MAX_CHRONICLE_ENTRIES_PER_PAIR))
+                }
                 saved.lastProactiveTurn?.let { turn ->
                     lastProactiveTurns[saved.key] = turn
                     if (turn > lastGlobalProactiveTurn) lastGlobalProactiveTurn = turn
@@ -282,6 +528,48 @@ internal object ChatStore {
         syncGame(gameId, chatData, createSession)
         return trackers.getOrPut(key) { ManipulationTracker() }
     }
+
+    @Synchronized
+    fun addChronicleEntry(key: String, entry: String) {
+        val clean = entry.trim()
+        if (clean.isEmpty()) return
+        val list = chronicles.getOrPut(key) { ArrayList() }
+        if (list.lastOrNull() == clean) return
+        list += clean
+        while (list.size > ChatSnapshotCodec.MAX_CHRONICLE_ENTRIES_PER_PAIR) {
+            list.removeAt(0)
+        }
+    }
+
+    @Synchronized
+    fun chronicleFor(key: String): List<String> = chronicles[key]?.toList().orEmpty()
+
+    @Synchronized
+    fun addTurnPersuasionBonus(key: String, turn: Int, delta: Float): Float {
+        if (delta <= 0f) return 0f
+        val prev = turnPersuasionUsed[key]
+        val existing = if (prev != null && prev.first == turn) prev.second else 0f
+        val next = (existing + delta).coerceAtMost(PersuasionEngine.MAX_TURN_PERSUASION_BONUS)
+        turnPersuasionUsed[key] = turn to next
+        return (next - existing).coerceAtLeast(0f)
+    }
+
+    @Synchronized
+    fun currentTurnPersuasionBonus(key: String, turn: Int): Float {
+        val prev = turnPersuasionUsed[key]
+        return if (prev != null && prev.first == turn) prev.second else 0f
+    }
+
+    @Synchronized
+    fun recordVerbalBluff(key: String, turn: Int, text: String) {
+        verbalBluffs[key] = TrackedVerbalBluff(turn, text)
+    }
+
+    @Synchronized
+    fun hasActiveVerbalBluff(key: String): Boolean = verbalBluffs.containsKey(key)
+
+    @Synchronized
+    fun consumeVerbalBluff(key: String): TrackedVerbalBluff? = verbalBluffs.remove(key)
 
     @Synchronized
     fun lastTradeDraftFor(key: String): ClassicTradeDraft? = lastTradeDrafts[key]
@@ -307,12 +595,13 @@ internal object ChatStore {
         else pendingProactiveDeals[key] = TurnScopedDeal(draft, turn)
     }
 
-    /** Clears all unconfirmed proactive deals and stale trade drafts from earlier turns so expired cards never linger in chat. */
     @Synchronized
     fun clearExpiredOnNewTurn(currentTurn: Int) {
         val expiredKeys = pendingProactiveDeals.entries.filter { it.value.createdTurn < currentTurn }.map { it.key }
         for (k in expiredKeys) pendingProactiveDeals.remove(k)
         lastTradeDrafts.clear()
+        val oldPersuasion = turnPersuasionUsed.entries.filter { it.value.first < currentTurn }.map { it.key }
+        for (k in oldPersuasion) turnPersuasionUsed.remove(k)
     }
 
     @Synchronized
@@ -330,15 +619,16 @@ internal object ChatStore {
     @Synchronized
     fun encodeCurrent(gameId: String): String {
         if (gameId != this.gameId) return ""
-        val keys = (sessions.keys + trackers.keys + lastProactiveTurns.keys).distinct()
+        val keys = (sessions.keys + trackers.keys + lastProactiveTurns.keys + chronicles.keys).distinct()
         val list = keys.mapNotNull { key ->
             val msgs = sessions[key]?.messages.orEmpty()
             val tracker = trackers[key]
             val (flat, asks) = tracker?.snapshotFlags() ?: (emptyList<Boolean>() to emptyList())
             val strikes = tracker?.hostileStrikes ?: 0
             val proTurn = lastProactiveTurns[key]
-            if (msgs.isEmpty() && flat.isEmpty() && asks.isEmpty() && strikes == 0 && proTurn == null) null
-            else SavedLeaderChat(key, msgs, flat, asks, strikes, proTurn)
+            val chron = chronicles[key].orEmpty()
+            if (msgs.isEmpty() && flat.isEmpty() && asks.isEmpty() && strikes == 0 && proTurn == null && chron.isEmpty()) null
+            else SavedLeaderChat(key, msgs, flat, asks, strikes, proTurn, chron)
         }
         val encoded = ChatSnapshotCodec.encode(list)
         loadedData = encoded

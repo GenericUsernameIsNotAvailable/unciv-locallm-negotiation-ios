@@ -24,6 +24,7 @@ class IOSDisplay : PlatformDisplay {
     @Volatile private var safeInsets = SafeInsets()
     @Volatile private var edgeToEdge = false
     @Volatile private var orientation = ScreenOrientation.Landscape
+    @Volatile private var chatOrientationOverride = false
     @Volatile private var orientationRevision = 0
     @Volatile private var keyboardTop: Float? = null
     private var controller: UncivIOSViewController? = null
@@ -52,18 +53,27 @@ class IOSDisplay : PlatformDisplay {
 
     override fun setOrientation(orientation: ScreenOrientation) {
         this.orientation = orientation
-        requestOrientation(notifyOnFailure = true)
+        requestOrientation(notifyOnFailure = true, forceGeometryUpdate = true)
     }
 
-    fun restoreOrientation() = requestOrientation(notifyOnFailure = false)
-
-    fun getOrientationMask(): UIInterfaceOrientationMask = when (orientation) {
-        ScreenOrientation.Landscape -> UIInterfaceOrientationMask.Landscape
-        ScreenOrientation.Portrait -> UIInterfaceOrientationMask.Portrait
-        ScreenOrientation.Auto -> UIInterfaceOrientationMask.AllButUpsideDown
+    fun setChatOrientationOverride(inChat: Boolean) {
+        if (chatOrientationOverride == inChat) return
+        chatOrientationOverride = inChat
+        requestOrientation(notifyOnFailure = false, forceGeometryUpdate = !inChat)
     }
 
-    private fun requestOrientation(notifyOnFailure: Boolean) {
+    fun restoreOrientation() = requestOrientation(notifyOnFailure = false, forceGeometryUpdate = !chatOrientationOverride)
+
+    fun getOrientationMask(): UIInterfaceOrientationMask {
+        if (chatOrientationOverride) return UIInterfaceOrientationMask.AllButUpsideDown
+        return when (orientation) {
+            ScreenOrientation.Landscape -> UIInterfaceOrientationMask.Landscape
+            ScreenOrientation.Portrait -> UIInterfaceOrientationMask.Portrait
+            ScreenOrientation.Auto -> UIInterfaceOrientationMask.AllButUpsideDown
+        }
+    }
+
+    private fun requestOrientation(notifyOnFailure: Boolean, forceGeometryUpdate: Boolean = true) {
         val revision = ++orientationRevision
         DispatchQueue.getMainQueue().async {
             if (revision != orientationRevision) return@async
@@ -71,16 +81,18 @@ class IOSDisplay : PlatformDisplay {
             if (!host.isViewLoaded) return@async
             val scene = host.view.window?.windowScene ?: return@async
             if (host.presentedViewController != null || scene.activationState != UISceneActivationState.ForegroundActive)
-                return@async // viewDidAppear/resume reapplies the latest preference.
+                return@async
             if (NSProcessInfo.getSharedProcessInfo().isOperatingSystemAtLeastVersion(NSOperatingSystemVersion(16, 0, 0))) {
                 host.setNeedsUpdateOfSupportedInterfaceOrientations()
-                scene.requestGeometryUpdate(UIWindowSceneGeometryPreferencesIOS(getOrientationMask())) { error ->
-                    if (revision != orientationRevision) return@requestGeometryUpdate
-                    Gdx.app.error("IOSDisplay", error.localizedDescription)
-                    if (notifyOnFailure) Gdx.app.postRunnable {
-                        if (revision != orientationRevision || !UncivGame.isCurrentInitialized()) return@postRunnable
-                        UncivGame.Current.screen?.let {
-                            ToastPopup("The screen orientation could not be changed. Try rotating your device.", it)
+                if (forceGeometryUpdate) {
+                    scene.requestGeometryUpdate(UIWindowSceneGeometryPreferencesIOS(getOrientationMask())) { error ->
+                        if (revision != orientationRevision) return@requestGeometryUpdate
+                        Gdx.app.error("IOSDisplay", error.localizedDescription)
+                        if (notifyOnFailure) Gdx.app.postRunnable {
+                            if (revision != orientationRevision || !UncivGame.isCurrentInitialized()) return@postRunnable
+                            UncivGame.Current.screen?.let {
+                                ToastPopup("The screen orientation could not be changed. Try rotating your device.", it)
+                            }
                         }
                     }
                 }
@@ -91,7 +103,6 @@ class IOSDisplay : PlatformDisplay {
         }
     }
 
-    /** UIKit calls this on its main thread, including changes that do not resize the window. */
     fun updateGeometry() {
         val view = controller?.view ?: return
         val width = view.bounds.width.toInt()
@@ -116,7 +127,6 @@ class IOSDisplay : PlatformDisplay {
         }
     }
 
-    /** Runs on the render thread, so events and stage coordinates always share the current viewport. */
     fun updateVisibleArea(stage: Stage?) {
         if (stage == null) return
         val bottom = keyboardTop?.let {

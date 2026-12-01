@@ -1,6 +1,8 @@
 package com.unciv.logic.commitments.llm
 
+import com.unciv.logic.commitments.roboHash
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
 import java.net.HttpURLConnection
@@ -8,10 +10,27 @@ import java.net.URI
 import java.util.Locale
 import java.util.zip.ZipInputStream
 
-/**
- * Specification for a quantized local neural language model sized for phones and desktops (1.0–2.7 GB).
- * Models can be downloaded on demand into the app's local `llm-models/` directory or run via a background runtime.
- */
+/** Receives UTF-8 token chunks as they are decoded on-device. */
+fun interface LlmTokenSink {
+    fun onToken(chunk: String)
+}
+
+object LlmStreamContext {
+    private val localSink = ThreadLocal<LlmTokenSink?>()
+
+    fun currentSink(): LlmTokenSink? = localSink.get()
+
+    fun <T> withSink(sink: LlmTokenSink?, block: () -> T): T {
+        val prev = localSink.get()
+        localSink.set(sink)
+        return try {
+            block()
+        } finally {
+            if (prev == null) localSink.remove() else localSink.set(prev)
+        }
+    }
+}
+
 data class MobileModelSpec(
     val id: String,
     val displayName: String,
@@ -19,129 +38,228 @@ data class MobileModelSpec(
     val approxSizeMb: Int,
     val recommendedRamGb: Int,
     val downloadUrl: String,
-    val ollamaTag: String
+    val ollamaTag: String,
+    val speedLabel: String = "~1-2s",
+    val bestFor: String = "Balanced on-device diplomacy chat",
+    val caveat: String = "",
+    val isLegacy: Boolean = false,
+    val isCustom: Boolean = false
 ) {
+    override fun hashCode(): Int = roboHash(
+        id, displayName, fileName, approxSizeMb, recommendedRamGb, downloadUrl,
+        ollamaTag, speedLabel, bestFor, caveat, isLegacy, isCustom
+    )
+
+    fun formattedSize(): String =
+        if (approxSizeMb >= 1024) String.format(Locale.ROOT, "%.1f GB", approxSizeMb / 1024.0)
+        else "$approxSizeMb MB"
+
     companion object {
+        const val RECOMMENDED_DEFAULT_TAG = "lfm2.5:1.2b"
+        const val FASTEST_FALLBACK_ID = "lfm2.5-1.2b-q4"
+
         val CATALOG: List<MobileModelSpec> = listOf(
             MobileModelSpec(
+                id = FASTEST_FALLBACK_ID,
+                displayName = "LiquidAI LFM2.5 1.2B Instruct (Q4_K_M)",
+                fileName = "LFM2.5-1.2B-Instruct-Q4_K_M.gguf",
+                approxSizeMb = 730,
+                recommendedRamGb = 4,
+                downloadUrl = "https://huggingface.co/LiquidAI/LFM2.5-1.2B-Instruct-GGUF/resolve/main/LFM2.5-1.2B-Instruct-Q4_K_M.gguf",
+                ollamaTag = RECOMMENDED_DEFAULT_TAG,
+                speedLabel = "~1s",
+                bestFor = "Instant replies, minimal storage, and smooth play on 4-6 GB devices",
+                caveat = "Compact 1.2B voice; upgrade to Llama 3.2 3B for richer prose."
+            ),
+            MobileModelSpec(
+                id = "llama3.2-3b-q4",
+                displayName = "Llama 3.2 3B Instruct (Q4_K_M)",
+                fileName = "Llama-3.2-3B-Instruct-Q4_K_M.gguf",
+                approxSizeMb = 2020,
+                recommendedRamGb = 6,
+                downloadUrl = "https://huggingface.co/bartowski/Llama-3.2-3B-Instruct-GGUF/resolve/main/Llama-3.2-3B-Instruct-Q4_K_M.gguf",
+                ollamaTag = "llama3.2:3b",
+                speedLabel = "~2-3s",
+                bestFor = "Best balanced upgrade: natural conversation and strong leader personality",
+                caveat = "Needs ~2.0 GB storage and 6 GB+ RAM."
+            ),
+            MobileModelSpec(
+                id = "qwen3.5-2b-q4",
+                displayName = "Qwen 3.5 2B (Q4_K_M)",
+                fileName = "Qwen3.5-2B-Q4_K_M.gguf",
+                approxSizeMb = 1310,
+                recommendedRamGb = 6,
+                downloadUrl = "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/main/Qwen3.5-2B-Q4_K_M.gguf",
+                ollamaTag = "qwen3.5:2b",
+                speedLabel = "~1-2s",
+                bestFor = "Compact upgrade: sharper than 1.2B while smaller than 3B",
+                caveat = "Hybrid architecture (no KV prefix reuse; non-thinking enforced)."
+            ),
+            MobileModelSpec(
+                id = "gemma3-4b-q4",
+                displayName = "Gemma 3 4B Instruct (Q4_K_M)",
+                fileName = "gemma-3-4b-it-Q4_K_M.gguf",
+                approxSizeMb = 2490,
+                recommendedRamGb = 8,
+                downloadUrl = "https://huggingface.co/unsloth/gemma-3-4b-it-GGUF/resolve/main/gemma-3-4b-it-Q4_K_M.gguf",
+                ollamaTag = "gemma3:4b",
+                speedLabel = "~3-4s",
+                bestFor = "Richest historical prose and roleplay on 8 GB+ devices",
+                caveat = "Heavier RAM footprint; falls back to LFM2.5 if iOS memory is tight."
+            ),
+            MobileModelSpec(
                 id = "gemma4-e2b-q4",
-                displayName = "Gemma 4 E2B Instruct (Q4_K_M, ~1.5 GB — Recommended for S25 / iPhone 16e / Desktop)",
+                displayName = "Gemma 4 E2B Instruct (Q4_K_M — Legacy)",
                 fileName = "gemma-4-e2b-it-Q4_K_M.gguf",
                 approxSizeMb = 1520,
                 recommendedRamGb = 8,
                 downloadUrl = "https://huggingface.co/bartowski/google_gemma-4-E2B-it-GGUF/resolve/main/google_gemma-4-E2B-it-Q4_K_M.gguf",
-                ollamaTag = "gemma4:e2b"
-            ),
-            MobileModelSpec(
-                id = "qwen2.5-1.5b-q4",
-                displayName = "Qwen 2.5 1.5B Instruct (Q4_K_M, ~1.0 GB — Ultra-light mobile / fast CPU)",
-                fileName = "qwen2.5-1.5b-instruct-q4_k_m.gguf",
-                approxSizeMb = 990,
-                recommendedRamGb = 6,
-                downloadUrl = "https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/qwen2.5-1.5b-instruct-q4_k_m.gguf",
-                ollamaTag = "qwen2.5:1.5b"
-            ),
-            MobileModelSpec(
-                id = "gemma4-e4b-q4",
-                displayName = "Gemma 4 E4B Instruct (Q4_K_M, ~2.7 GB — 12 GB+ RAM devices / Desktop)",
-                fileName = "gemma-4-e4b-it-Q4_K_M.gguf",
-                approxSizeMb = 2750,
-                recommendedRamGb = 12,
-                downloadUrl = "https://huggingface.co/unsloth/gemma-4-E4B-it-GGUF/resolve/main/gemma-4-E4B-it-Q4_K_M.gguf",
-                ollamaTag = "gemma4:e4b"
+                ollamaTag = "gemma4:e2b",
+                speedLabel = "~3-6s",
+                bestFor = "Legacy compatibility only",
+                caveat = "Not recommended: slower thinking architecture (suppressed for chat).",
+                isLegacy = true
             )
         )
 
-        fun byIdOrDefault(id: String): MobileModelSpec =
-            CATALOG.firstOrNull { it.id.equals(id, ignoreCase = true) || it.ollamaTag.equals(id, ignoreCase = true) }
-                ?: CATALOG.first()
+        fun primaryCatalog(): List<MobileModelSpec> = CATALOG.filter { !it.isLegacy }
+        fun legacyCatalog(): List<MobileModelSpec> = CATALOG.filter { it.isLegacy }
+        fun fastestFallback(): MobileModelSpec = CATALOG.first { it.id == FASTEST_FALLBACK_ID }
+
+        fun byIdOrDefault(id: String, customModels: List<MobileModelSpec> = emptyList()): MobileModelSpec =
+            (CATALOG + customModels).firstOrNull {
+                it.id.equals(id, ignoreCase = true) ||
+                    it.ollamaTag.equals(id, ignoreCase = true) ||
+                    it.fileName.equals(id, ignoreCase = true)
+            } ?: fastestFallback()
     }
 }
 
-/**
- * Platform-independent seam for an in-process on-device inference runtime (llama.cpp JNI / LiteRT-LM on Android,
- * llama.cpp Metal XCFramework on iOS). Because mobile devices share RAM between the OS, GPU, and the game,
- * the model is loaded when diplomacy chat opens and unloaded when diplomacy closes.
- */
 interface NativeLlmBridge {
     val runtimeName: String
     val isLoaded: Boolean
-
-    /** Loads the quantized model file at [modelPath] into native memory. */
     fun loadModel(modelPath: String, contextSize: Int = 2048, gpuLayers: Int = 99)
-
-    /** Frees native model weights and KV-cache memory when leaving the diplomacy screen. */
     fun unloadModel()
-
-    /** Runs synchronous generation on the loaded native model (called from a background thread). */
     fun generate(request: LlmRequest): LlmResponse
+    fun getChatTemplate(): String = ""
+    fun prePrefill(systemPrompt: String) {}
 }
 
-/**
- * Manages the on-device `llm-models/` directory inside the app's local storage, tracks which `.gguf` models
- * and standalone `llama-server` binaries are downloaded, and streams downloads with progress updates.
- */
 class OnDeviceModelManager(private val modelsDirProvider: () -> File) {
-
     fun modelsDir(): File = modelsDirProvider().apply { if (!exists()) mkdirs() }
-
     fun binDir(): File = File(modelsDir(), "bin").apply { if (!exists()) mkdirs() }
-
     fun modelFile(spec: MobileModelSpec): File = File(modelsDir(), spec.fileName)
+
+    fun isValidGgufFile(file: File): Boolean {
+        if (!file.isFile || file.length() <= MIN_VALID_MODEL_BYTES) return false
+        return hasGgufMagicHeader(file)
+    }
 
     fun isDownloaded(spec: MobileModelSpec): Boolean {
         val file = modelFile(spec)
-        return file.exists() && file.length() > MIN_VALID_MODEL_BYTES
+        return file.isFile && file.length() > MIN_VALID_MODEL_BYTES
     }
 
-    fun downloadedModels(): List<MobileModelSpec> =
-        MobileModelSpec.CATALOG.filter { isDownloaded(it) }
+    fun customModels(): List<MobileModelSpec> {
+        val dir = modelsDir()
+        val knownNames = MobileModelSpec.CATALOG.map { it.fileName.lowercase(Locale.ROOT) }.toSet()
+        val files = dir.listFiles() ?: return emptyList()
+        return files
+            .filter { f ->
+                f.isFile &&
+                    f.name.endsWith(".gguf", ignoreCase = true) &&
+                    f.name.lowercase(Locale.ROOT) !in knownNames &&
+                    isValidGgufFile(f)
+            }
+            .sortedBy { it.name.lowercase(Locale.ROOT) }
+            .map { f ->
+                val sizeMb = ((f.length() / (1024L * 1024L)).toInt()).coerceAtLeast(1)
+                val base = f.name.removeSuffix(".gguf").removeSuffix(".GGUF")
+                val id = "custom:${f.name}"
+                MobileModelSpec(
+                    id = id,
+                    displayName = "$base (Custom GGUF)",
+                    fileName = f.name,
+                    approxSizeMb = sizeMb,
+                    recommendedRamGb = ((sizeMb / 500) + 2).coerceIn(4, 16),
+                    downloadUrl = "",
+                    ollamaTag = id,
+                    speedLabel = "Custom",
+                    bestFor = "User-supplied GGUF model (auto-detected chat template)",
+                    caveat = "Performance and RAM usage depend on your chosen quantisation.",
+                    isLegacy = false,
+                    isCustom = true
+                )
+            }
+    }
 
-    fun deleteModel(spec: MobileModelSpec): Boolean =
-        modelFile(spec).takeIf { it.exists() }?.delete() ?: false
+    fun allModels(): List<MobileModelSpec> = MobileModelSpec.CATALOG + customModels()
+    fun downloadedModels(): List<MobileModelSpec> = allModels().filter { isDownloaded(it) }
+    fun hasAnyDownloadedModel(): Boolean = downloadedModels().isNotEmpty()
+    fun deleteModel(spec: MobileModelSpec): Boolean = modelFile(spec).takeIf { it.exists() }?.delete() ?: false
 
-    /** Locates a standalone `llama-server` executable inside `llm-models/bin/`, `llm-models/`, or on `PATH`. */
     fun findLlamaServerBinary(): File? {
         val isWin = System.getProperty("os.name").orEmpty().lowercase(Locale.ROOT).contains("win")
         val exeName = if (isWin) "llama-server.exe" else "llama-server"
-        val candidates = listOf(
-            File(binDir(), exeName),
-            File(modelsDir(), exeName)
-        )
+        val candidates = listOf(File(binDir(), exeName), File(modelsDir(), exeName))
         for (c in candidates) {
             if (c.isFile && c.length() > 10_000L) return c
         }
         return BackgroundLlmRunner.findExecutableOnPath(exeName)
     }
 
-    /**
-     * Downloads [spec] into `modelsDir()` via a `.part` temporary file and renames it atomically on completion.
-     * On desktop platforms, if no standalone `llama-server` binary is present in `binDir()`, also downloads and
-     * extracts the standalone `llama.cpp` server binary so the `.gguf` model can run with zero external tools.
-     */
     fun download(spec: MobileModelSpec, onProgress: (downloadedMb: Int, totalMb: Int) -> Unit = { _, _ -> }): File {
         try {
             if (findLlamaServerBinary() == null) {
                 downloadStandaloneLlamaServerIfDesktop()
             }
         } catch (_: Exception) {
-            // Non-fatal if offline or on a mobile OS where JNI is used instead
         }
+        return downloadGgufToFile(spec.downloadUrl, spec.fileName, spec.approxSizeMb, onProgress)
+    }
 
+    fun downloadCustomUrl(
+        url: String,
+        onProgress: (downloadedMb: Int, totalMb: Int) -> Unit = { _, _ -> }
+    ): MobileModelSpec {
+        val trimmed = url.trim()
+        if (!trimmed.startsWith("https://", ignoreCase = true)) {
+            throw LlmException("Custom model URL must start with https://")
+        }
+        val rawPath = try {
+            URI(trimmed).path.orEmpty()
+        } catch (e: Exception) {
+            throw LlmException("Invalid custom model URL", e)
+        }
+        val rawName = rawPath.substringAfterLast('/').ifBlank { "custom-model.gguf" }
+            .replace(Regex("""[^A-Za-z0-9._-]"""), "_")
+        val fileName = if (rawName.endsWith(".gguf", ignoreCase = true)) rawName else "$rawName.gguf"
+        val downloaded = downloadGgufToFile(trimmed, fileName, approxSizeMb = 0, onProgress = onProgress)
+        return customModels().firstOrNull { it.fileName.equals(downloaded.name, ignoreCase = true) }
+            ?: MobileModelSpec.CATALOG.firstOrNull { it.fileName.equals(downloaded.name, ignoreCase = true) }
+            ?: throw LlmException("Downloaded file is not a valid GGUF model.")
+    }
+
+    private fun downloadGgufToFile(
+        url: String,
+        fileName: String,
+        approxSizeMb: Int,
+        onProgress: (downloadedMb: Int, totalMb: Int) -> Unit
+    ): File {
         val dir = modelsDir().apply { mkdirs() }
-        val target = File(dir, spec.fileName)
-        val part = File(dir, "${spec.fileName}.part")
+        val target = File(dir, fileName)
+        val part = File(dir, "$fileName.part")
         part.parentFile?.mkdirs()
         var connection: HttpURLConnection? = null
         try {
-            val conn = openWithRedirects(spec.downloadUrl)
+            val conn = openWithRedirects(url)
             connection = conn
             val status = conn.responseCode
             if (status !in 200..299) {
                 throw LlmException("Model download failed with HTTP $status")
             }
             val totalBytes = conn.getHeaderField("Content-Length")?.toLongOrNull() ?: conn.contentLength.toLong()
-            val totalMb = if (totalBytes > 0) (totalBytes / (1024 * 1024)).toInt() else spec.approxSizeMb
+            val totalMb = if (totalBytes > 0) (totalBytes / (1024 * 1024)).toInt() else approxSizeMb
             var downloadedBytes = 0L
             var lastReportedMb = -1
 
@@ -161,12 +279,17 @@ class OnDeviceModelManager(private val modelsDirProvider: () -> File) {
                     }
                 }
             }
+            if (!hasGgufMagicHeader(part)) {
+                part.delete()
+                throw LlmException("Downloaded file is not a valid GGUF model (missing GGUF header).")
+            }
             if (target.exists()) target.delete()
             if (!part.renameTo(target)) {
                 throw LlmException("Could not move downloaded model into ${target.absolutePath}")
             }
             return target
         } catch (e: IOException) {
+            part.delete()
             throw LlmException("Model download interrupted: ${e.message}", e)
         } finally {
             connection?.disconnect()
@@ -184,7 +307,7 @@ class OnDeviceModelManager(private val modelsDirProvider: () -> File) {
             conn.connectTimeout = 15_000
             conn.readTimeout = 60_000
             conn.instanceFollowRedirects = false
-            conn.setRequestProperty("User-Agent", "Unciv-LLM/1.0")
+            conn.setRequestProperty("User-Agent", "Unciv-LLM/1.3.6")
             val status = try {
                 conn.responseCode
             } catch (e: Throwable) {
@@ -224,10 +347,7 @@ class OnDeviceModelManager(private val modelsDirProvider: () -> File) {
                 "https://github.com/ggml-org/llama.cpp/releases/download/b5092/llama-b5092-bin-ubuntu-x64.zip"
             else -> return
         }
-        val conn = URI(zipUrl).toURL().openConnection() as HttpURLConnection
-        conn.connectTimeout = 15_000
-        conn.readTimeout = 60_000
-        conn.instanceFollowRedirects = true
+        val conn = openWithRedirects(zipUrl)
         try {
             if (conn.responseCode !in 200..299) return
             val targetDir = binDir()
@@ -262,7 +382,23 @@ class OnDeviceModelManager(private val modelsDirProvider: () -> File) {
     }
 
     companion object {
-        private const val MIN_VALID_MODEL_BYTES = 1024L * 1024L // 1 MB minimum sanity check
+        private const val MIN_VALID_MODEL_BYTES = 1024L * 1024L
+
+        fun hasGgufMagicHeader(file: File): Boolean {
+            if (!file.isFile || file.length() < 4L) return false
+            return try {
+                FileInputStream(file).use { fis ->
+                    val magic = ByteArray(4)
+                    fis.read(magic) == 4 &&
+                        magic[0] == 'G'.code.toByte() &&
+                        magic[1] == 'G'.code.toByte() &&
+                        magic[2] == 'U'.code.toByte() &&
+                        magic[3] == 'F'.code.toByte()
+                }
+            } catch (_: IOException) {
+                false
+            }
+        }
     }
 }
 
@@ -566,11 +702,6 @@ object BackgroundLlmRunner {
     }
 }
 
-/**
- * An [LlmBackend] that runs entirely inside the app via a [NativeLlmBridge].
- * Automatically loads the selected [MobileModelSpec] when a chat message is sent, and unloads it
- * when [unload] is called (for example, when closing the diplomacy screen on a phone).
- */
 class OnDeviceLlmBackend(
     private val bridgeProvider: () -> NativeLlmBridge?,
     private val modelManager: OnDeviceModelManager,
@@ -578,40 +709,74 @@ class OnDeviceLlmBackend(
 ) : LlmBackend {
     private val lock = Any()
     private var loadedPath: String? = null
+    @Volatile
+    var activeLoadedSpec: MobileModelSpec? = null
+        private set
+
+    fun resolveActiveSpec(): MobileModelSpec? {
+        val preferred = selectedSpec()
+        if (modelManager.isDownloaded(preferred)) return preferred
+        val fallback = MobileModelSpec.fastestFallback()
+        if (modelManager.isDownloaded(fallback)) return fallback
+        return modelManager.downloadedModels().minByOrNull { it.approxSizeMb }
+    }
 
     override val isAvailable: Boolean
-        get() = bridgeProvider() != null && modelManager.isDownloaded(selectedSpec())
+        get() = bridgeProvider() != null && resolveActiveSpec() != null
 
-    /** Pre-loads the selected GGUF model into native RAM when ChatTable opens so the first reply has zero cold-start delay. */
+    private fun loadWithFallback(bridge: NativeLlmBridge, preferred: MobileModelSpec): MobileModelSpec {
+        val preferredPath = modelManager.modelFile(preferred).absolutePath
+        if (bridge.isLoaded && loadedPath == preferredPath) {
+            activeLoadedSpec = preferred
+            return preferred
+        }
+        try {
+            if (bridge.isLoaded) bridge.unloadModel()
+            bridge.loadModel(preferredPath)
+            loadedPath = preferredPath
+            activeLoadedSpec = preferred
+            return preferred
+        } catch (e: Throwable) {
+            val fallback = MobileModelSpec.fastestFallback()
+            if (fallback.id != preferred.id && modelManager.isDownloaded(fallback)) {
+                val fallbackPath = modelManager.modelFile(fallback).absolutePath
+                try {
+                    if (bridge.isLoaded) bridge.unloadModel()
+                    bridge.loadModel(fallbackPath)
+                    loadedPath = fallbackPath
+                    activeLoadedSpec = fallback
+                    return fallback
+                } catch (_: Throwable) {
+                }
+            }
+            loadedPath = null
+            activeLoadedSpec = null
+            throw if (e is LlmException) e else LlmException("Failed to load model '${preferred.displayName}': ${e.message}", e)
+        }
+    }
+
     fun warmUp() = synchronized(lock) {
         val bridge = bridgeProvider() ?: return@synchronized
-        val spec = selectedSpec()
-        if (!modelManager.isDownloaded(spec)) return@synchronized
-        val path = modelManager.modelFile(spec).absolutePath
-        if (!bridge.isLoaded || loadedPath != path) {
-            if (bridge.isLoaded) bridge.unloadModel()
-            bridge.loadModel(path)
-            loadedPath = path
-        }
+        val spec = resolveActiveSpec() ?: return@synchronized
+        loadWithFallback(bridge, spec)
+    }
+
+    fun prePrefill(systemPrompt: String) = synchronized(lock) {
+        val bridge = bridgeProvider() ?: return@synchronized
+        val spec = resolveActiveSpec() ?: return@synchronized
+        loadWithFallback(bridge, spec)
+        bridge.prePrefill(systemPrompt)
     }
 
     override fun generate(request: LlmRequest): LlmResponse = synchronized(lock) {
         val bridge = bridgeProvider()
             ?: throw LlmException("No on-device native LLM runtime is registered on this platform.")
-        val spec = selectedSpec()
-        if (!modelManager.isDownloaded(spec)) {
-            throw LlmException("On-device model '${spec.displayName}' is not downloaded yet. Use the Model button to download it.")
-        }
-        val path = modelManager.modelFile(spec).absolutePath
-        if (!bridge.isLoaded || loadedPath != path) {
-            if (bridge.isLoaded) bridge.unloadModel()
-            bridge.loadModel(path)
-            loadedPath = path
-        }
+        val spec = resolveActiveSpec()
+            ?: throw LlmException("On-device model is not downloaded yet. Open AI Model Setup to download one.")
+        loadWithFallback(bridge, spec)
         bridge.generate(request)
     }
 
-    /** Frees the native model from mobile RAM when the player leaves the diplomacy screen. */
     fun unload() {
         synchronized(lock) {
             val bridge = bridgeProvider()
@@ -619,25 +784,17 @@ class OnDeviceLlmBackend(
                 bridge.unloadModel()
             }
             loadedPath = null
+            activeLoadedSpec = null
         }
     }
 }
 
-/**
- * Native JNI bridge to in-process `llama.cpp` (`libunciv_llama.so` on Android arm64, `unciv_llama` static/dynamic
- * library on iOS/Desktop). Runs quantized `.gguf` models 100% locally inside the app process.
- */
 object JniLlamaCppBridge : NativeLlmBridge {
     override val runtimeName: String = "llama.cpp-jni"
-
-    @Volatile
-    private var libraryLinked: Boolean = false
-
-    @Volatile
-    private var modelHandle: Long = 0L
-
-    @Volatile
-    private var activeModelPath: String = ""
+    @Volatile private var libraryLinked: Boolean = false
+    @Volatile private var modelHandle: Long = 0L
+    @Volatile private var activeModelPath: String = ""
+    @Volatile private var cachedChatTemplate: String = ""
 
     init {
         libraryLinked = try {
@@ -655,7 +812,6 @@ object JniLlamaCppBridge : NativeLlmBridge {
     }
 
     val isNativeLibraryAvailable: Boolean get() = libraryLinked
-
     override val isLoaded: Boolean get() = modelHandle != 0L
 
     override fun loadModel(modelPath: String, contextSize: Int, gpuLayers: Int) {
@@ -664,57 +820,185 @@ object JniLlamaCppBridge : NativeLlmBridge {
         activeModelPath = modelPath
         modelHandle = nativeLoadModel(modelPath, contextSize, gpuLayers)
         if (modelHandle == 0L) throw LlmException("Failed to load on-device GGUF model at $modelPath")
+        cachedChatTemplate = try {
+            nativeGetChatTemplate(modelHandle)
+        } catch (_: Throwable) {
+            ""
+        }
     }
 
     override fun unloadModel() {
         val h = modelHandle
         if (h != 0L && libraryLinked) {
             modelHandle = 0L
+            cachedChatTemplate = ""
             nativeFreeModel(h)
+        }
+    }
+
+    override fun getChatTemplate(): String = cachedChatTemplate
+
+    override fun prePrefill(systemPrompt: String) {
+        val h = modelHandle
+        if (h == 0L || !libraryLinked || systemPrompt.isBlank()) return
+        val allowReuse = supportsPrefixReuse(activeModelPath, cachedChatTemplate)
+        if (!allowReuse) return
+        val prefix = buildSystemPrefixForModel(systemPrompt, activeModelPath, cachedChatTemplate)
+        if (prefix.isNotEmpty()) {
+            try {
+                nativePrePrefill(h, prefix, true)
+            } catch (_: Throwable) {
+            }
         }
     }
 
     override fun generate(request: LlmRequest): LlmResponse {
         val h = modelHandle
         if (h == 0L || !libraryLinked) throw LlmException("On-device GGUF model is not loaded.")
-        val prompt = buildChatMlPrompt(request)
-        val out = nativeGenerate(h, prompt, request.maxTokens, request.temperature)
+        val prompt = buildPromptForModel(request, activeModelPath, cachedChatTemplate)
+        val suppressThinking = shouldSuppressThinking(request, activeModelPath, cachedChatTemplate)
+        val allowReuse = supportsPrefixReuse(activeModelPath, cachedChatTemplate)
+        val sink = LlmStreamContext.currentSink()
+        val out = nativeGenerateStream(h, prompt, request.maxTokens, request.temperature, suppressThinking, allowReuse, sink)
         return LlmResponse(out)
     }
 
-    private fun buildChatMlPrompt(request: LlmRequest): String =
-        buildPromptForModel(request, activeModelPath)
-
-    /**
-     * Formats [request] using the exact native chat template for the loaded model family:
-     * - Gemma 4 (`gemma-4-*`): `<|turn>system\n...<turn|>\n<|turn>user\n...<turn|>\n<|turn>model\n<|channel>thought\n<channel|>`
-     *   (omits `<|think|>` in system turn and pre-closes an empty thought channel so Gemma 4 skips internal reasoning).
-     * - Qwen 2.5 / ChatML: `<|im_start|>system\n...<|im_end|>\n...<|im_start|>assistant\n`.
-     */
-    fun buildPromptForModel(request: LlmRequest, modelPath: String): String = buildString {
+    fun supportsPrefixReuse(modelPath: String, nativeTemplate: String = ""): Boolean {
         val lower = modelPath.lowercase(Locale.ROOT)
-        val isGemma4 = lower.contains("gemma-4") || lower.contains("gemma4")
-        val isOlderGemma = !isGemma4 && lower.contains("gemma")
+        if (lower.contains("gemma-4") || lower.contains("gemma4")) return false
+        if (lower.contains("lfm2") || lower.contains("lfm-2")) return false
+        if (lower.contains("qwen3.5") || lower.contains("qwen-3.5") || lower.contains("qwen_3.5")) return false
+        if (nativeTemplate.contains("<|turn>")) return false
+        return true
+    }
+
+    fun shouldSuppressThinking(request: LlmRequest, modelPath: String, nativeTemplate: String = ""): Boolean {
+        if (request.reasoningEffort != null && !request.reasoningEffort.equals("none", ignoreCase = true)) {
+            return false
+        }
+        val lower = modelPath.lowercase(Locale.ROOT)
+        return lower.contains("gemma-4") || lower.contains("gemma4") ||
+            lower.contains("qwen3") || lower.contains("qwen-3") ||
+            nativeTemplate.contains("<|channel>") || nativeTemplate.contains("<think>")
+    }
+
+    private enum class PromptFamily { Gemma4, Llama3, Gemma23, Mistral, Qwen3Thinking, ChatMl }
+
+    private fun detectPromptFamily(modelPath: String, nativeTemplate: String): PromptFamily {
+        val lower = modelPath.lowercase(Locale.ROOT)
+        return when {
+            nativeTemplate.contains("<|turn>") || lower.contains("gemma-4") || lower.contains("gemma4") ->
+                PromptFamily.Gemma4
+            nativeTemplate.contains("<|start_header_id|>") || lower.contains("llama-3") || lower.contains("llama3") ->
+                PromptFamily.Llama3
+            nativeTemplate.contains("<start_of_turn>") || lower.contains("gemma-3") || lower.contains("gemma3") ||
+                lower.contains("gemma-2") || lower.contains("gemma2") || lower.contains("gemma") ->
+                PromptFamily.Gemma23
+            nativeTemplate.contains("[INST]") || lower.contains("mistral") || lower.contains("mixtral") ->
+                PromptFamily.Mistral
+            nativeTemplate.contains("<think>") || lower.contains("qwen3") || lower.contains("qwen-3") ->
+                PromptFamily.Qwen3Thinking
+            else -> PromptFamily.ChatMl
+        }
+    }
+
+    fun buildSystemPrefixForModel(system: String, modelPath: String, nativeTemplate: String = ""): String =
+        when (detectPromptFamily(modelPath, nativeTemplate)) {
+            PromptFamily.Llama3 ->
+                "<|start_header_id|>system<|end_header_id|>\n\n${system.trim()}<|eot_id|>"
+            PromptFamily.Gemma23 ->
+                "<start_of_turn>user\n${system.trim()}\n\n"
+            PromptFamily.ChatMl, PromptFamily.Qwen3Thinking ->
+                "<|im_start|>system\n${system.trim()}<|im_end|>\n"
+            PromptFamily.Gemma4 ->
+                "<|turn>system\n${system.trim()}<turn|>\n"
+            PromptFamily.Mistral ->
+                "[INST] ${system.trim()}\n\n"
+        }
+
+    fun buildPromptForModel(request: LlmRequest, modelPath: String, nativeTemplate: String = ""): String = buildString {
+        val family = detectPromptFamily(modelPath, nativeTemplate)
+        val thinkingOff = request.reasoningEffort == null || request.reasoningEffort.equals("none", ignoreCase = true)
         val recentHistory = request.history.takeLast(6)
-        when {
-            isGemma4 -> {
+        when (family) {
+            PromptFamily.Gemma4 -> {
                 append("<|turn>system\n").append(request.system.trim()).append("<turn|>\n")
                 for (msg in recentHistory) {
                     val role = if (msg.role == "assistant") "model" else "user"
                     append("<|turn>").append(role).append("\n").append(msg.content.trim()).append("<turn|>\n")
                 }
                 append("<|turn>user\n").append(request.user.trim()).append("<turn|>\n")
-                append("<|turn>model\n<|channel>thought\n<channel|>")
-            }
-            isOlderGemma -> {
-                append("<start_of_turn>user\n").append(request.system.trim()).append("\n\n")
-                for (msg in recentHistory) {
-                    val speaker = if (msg.role == "user") "Player" else "Leader"
-                    append(speaker).append(": ").append(msg.content.trim()).append("\n")
+                if (thinkingOff) {
+                    append("<|turn>model\n<|channel>thought\nThinking skipped.\n<channel|>")
+                } else {
+                    append("<|turn>model\n")
                 }
-                append("Player: ").append(request.user.trim()).append("<end_of_turn>\n<start_of_turn>model\n")
             }
-            else -> {
+            PromptFamily.Llama3 -> {
+                append("<|start_header_id|>system<|end_header_id|>\n\n").append(request.system.trim()).append("<|eot_id|>")
+                for (msg in recentHistory) {
+                    val role = if (msg.role == "assistant") "assistant" else "user"
+                    append("<|start_header_id|>").append(role).append("<|end_header_id|>\n\n")
+                        .append(msg.content.trim()).append("<|eot_id|>")
+                }
+                append("<|start_header_id|>user<|end_header_id|>\n\n").append(request.user.trim()).append("<|eot_id|>")
+                append("<|start_header_id|>assistant<|end_header_id|>\n\n")
+            }
+            PromptFamily.Gemma23 -> {
+                val sys = request.system.trim()
+                if (recentHistory.isEmpty()) {
+                    append("<start_of_turn>user\n").append(sys).append("\n\n").append(request.user.trim())
+                        .append("<end_of_turn>\n<start_of_turn>model\n")
+                } else {
+                    var prepended = false
+                    for (msg in recentHistory) {
+                        val role = if (msg.role == "assistant") "model" else "user"
+                        append("<start_of_turn>").append(role).append("\n")
+                        if (!prepended && role == "user") {
+                            append(sys).append("\n\n")
+                            prepended = true
+                        }
+                        append(msg.content.trim()).append("<end_of_turn>\n")
+                    }
+                    append("<start_of_turn>user\n")
+                    if (!prepended) append(sys).append("\n\n")
+                    append(request.user.trim()).append("<end_of_turn>\n<start_of_turn>model\n")
+                }
+            }
+            PromptFamily.Mistral -> {
+                val sys = request.system.trim()
+                if (recentHistory.isEmpty()) {
+                    append("[INST] ").append(sys).append("\n\n").append(request.user.trim()).append(" [/INST]")
+                } else {
+                    var prepended = false
+                    for (msg in recentHistory) {
+                        if (msg.role == "assistant") {
+                            append(" ").append(msg.content.trim()).append("</s>")
+                        } else {
+                            append("[INST] ")
+                            if (!prepended) {
+                                append(sys).append("\n\n")
+                                prepended = true
+                            }
+                            append(msg.content.trim()).append(" [/INST]")
+                        }
+                    }
+                    append("[INST] ")
+                    if (!prepended) append(sys).append("\n\n")
+                    append(request.user.trim()).append(" [/INST]")
+                }
+            }
+            PromptFamily.Qwen3Thinking -> {
+                append("<|im_start|>system\n").append(request.system.trim()).append("<|im_end|>\n")
+                for (msg in recentHistory) {
+                    append("<|im_start|>").append(msg.role).append("\n").append(msg.content.trim()).append("<|im_end|>\n")
+                }
+                append("<|im_start|>user\n").append(request.user.trim()).append("<|im_end|>\n<|im_start|>assistant\n")
+                if (thinkingOff) {
+                    append("<think>\n\n</think>\n")
+                }
+            }
+            PromptFamily.ChatMl -> {
                 append("<|im_start|>system\n").append(request.system.trim()).append("<|im_end|>\n")
                 for (msg in recentHistory) {
                     append("<|im_start|>").append(msg.role).append("\n").append(msg.content.trim()).append("<|im_end|>\n")
@@ -727,5 +1011,16 @@ object JniLlamaCppBridge : NativeLlmBridge {
     @JvmStatic private external fun nativeIsAvailable(): Boolean
     @JvmStatic private external fun nativeLoadModel(modelPath: String, contextSize: Int, gpuLayers: Int): Long
     @JvmStatic private external fun nativeFreeModel(handle: Long)
+    @JvmStatic private external fun nativeGetChatTemplate(handle: Long): String
+    @JvmStatic private external fun nativePrePrefill(handle: Long, promptPrefix: String, allowPrefixReuse: Boolean)
     @JvmStatic private external fun nativeGenerate(handle: Long, prompt: String, maxTokens: Int, temperature: Float): String
+    @JvmStatic private external fun nativeGenerateStream(
+        handle: Long,
+        prompt: String,
+        maxTokens: Int,
+        temperature: Float,
+        suppressThoughtChannel: Boolean,
+        allowPrefixReuse: Boolean,
+        tokenSink: LlmTokenSink?
+    ): String
 }

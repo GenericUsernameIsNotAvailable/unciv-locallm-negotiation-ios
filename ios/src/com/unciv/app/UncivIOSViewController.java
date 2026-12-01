@@ -3,6 +3,7 @@ package com.unciv.app;
 import com.badlogic.gdx.backends.iosrobovm.IOSApplication;
 import com.badlogic.gdx.backends.iosrobovm.IOSGraphics;
 import com.badlogic.gdx.backends.iosrobovm.IOSUIViewController;
+import com.unciv.logic.negotiation.LlmSettings;
 import com.unciv.utils.Display;
 import org.robovm.apple.coregraphics.CGRect;
 import org.robovm.apple.foundation.NSNotificationCenter;
@@ -10,7 +11,7 @@ import org.robovm.apple.foundation.NSObject;
 import org.robovm.apple.uikit.UIInterfaceOrientationMask;
 import org.robovm.apple.uikit.UIWindow;
 
-/** Shared by normal and instrumented builds so their rotation and inset behavior stays identical. */
+/** Shared by normal and instrumented builds so their rotation, memory warning, and inset behavior stays identical. */
 public class UncivIOSViewController extends IOSUIViewController {
     private final IOSDisplay display;
     private NSObject keyboardObserver;
@@ -23,6 +24,12 @@ public class UncivIOSViewController extends IOSUIViewController {
 
     @Override public UIInterfaceOrientationMask getSupportedInterfaceOrientations() {
         return display == null ? UIInterfaceOrientationMask.Landscape : display.getOrientationMask();
+    }
+
+    @Override public void didReceiveMemoryWarning() {
+        super.didReceiveMemoryWarning();
+        // Release on-device LLM weights immediately under iOS memory pressure to avoid Jetsam termination.
+        LlmSettings.INSTANCE.onDiplomacyClosed(true);
     }
 
     @Override public void viewDidLayoutSubviews() {

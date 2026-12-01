@@ -54,6 +54,10 @@ import com.unciv.logic.commitments.llm.LeaderProfile
 import com.unciv.logic.commitments.llm.LlmBackend
 import com.unciv.logic.commitments.llm.ManipulationSignal
 import com.unciv.logic.commitments.llm.MessageToneAnalysis
+import com.unciv.logic.civilization.diplomacy.DiplomaticStatus
+import com.unciv.logic.commitments.llm.PersuasionContext
+import com.unciv.logic.commitments.llm.PersuasionEngine
+import com.unciv.logic.commitments.llm.PersuasionResult
 import com.unciv.logic.commitments.llm.ProposalAssessment
 import com.unciv.logic.commitments.llm.ProposalParser
 import com.unciv.logic.commitments.llm.SemanticAnalysis
@@ -98,6 +102,13 @@ internal data class SemanticTurnContext(
 }
 
 /** Everything prepared before a chat message is sent to the language model. */
+internal data class HybridReplyResult(
+    val prepared: PreparedChatTurn,
+    val replyText: String
+) {
+    override fun hashCode(): Int = roboHash(prepared, replyText)
+}
+
 internal data class PreparedChatTurn(
     val profile: LeaderProfile,
     val facts: NegotiationFacts,
@@ -106,11 +117,21 @@ internal data class PreparedChatTurn(
     val classicTrade: ClassicTradeAssessment? = null,
     val executableTrade: Trade? = null,
     val intelReport: IntelReport? = null,
-    val denouncedNow: Boolean = false
+    val denouncedNow: Boolean = false,
+    val persuasion: PersuasionResult? = null,
+    val deceitCalledOutNotice: String? = null
 ) {
     override fun hashCode(): Int = roboHash(
-        profile, facts, tone, proposal, classicTrade, executableTrade, intelReport, denouncedNow
+        profile, facts, tone, proposal, classicTrade, executableTrade, intelReport,
+        denouncedNow, persuasion, deceitCalledOutNotice
     )
+
+    val combinedToneNote: String
+        get() = listOfNotNull(
+            tone.promptNote.takeIf { it.isNotBlank() },
+            persuasion?.promptNote?.takeIf { it.isNotBlank() },
+            if (deceitCalledOutNotice != null) "The player just confronted you about an earlier unbound verbal promise you made without a formal treaty." else null
+        ).joinToString(" ")
 
     val directive: String
         get() = proposal?.toPromptDirective()
@@ -301,11 +322,42 @@ class NegotiationSystem(private val gameInfo: GameInfo) {
 
     fun onWarDeclared(attacker: Civilization, defender: Civilization, warType: WarType) {
         if (warType != WarType.DirectWar && warType != WarType.JoinWar && warType != WarType.TeamWar) return
+        val brokeDof = attacker.getDiplomacyManager(defender)?.hasFlag(DiplomacyFlags.DeclarationOfFriendship) == true
+        val hadPact = manager.isForbidden(attacker.civID, AiAction.DeclareWar(defender.civID))
         manager.onEvent(WorldEvent.WarDeclared(attacker.civID, defender.civID))
+        val betrayalTag = when {
+            brokeDof && hadPact -> " (breaking both a Declaration of Friendship and an active pact!)"
+            brokeDof -> " (breaking a Declaration of Friendship!)"
+            hadPact -> " (breaking an active non-aggression pact!)"
+            else -> ""
+        }
+        val entry = "Turn ${gameInfo.turns}: ${attacker.civName} declared war on ${defender.civName}$betrayalTag."
+        if (attacker.isAI() && defender.isHuman()) {
+            ChatStore.addChronicleEntry("${attacker.civID}>${defender.civID}", entry)
+        } else if (defender.isAI() && attacker.isHuman()) {
+            ChatStore.addChronicleEntry("${defender.civID}>${attacker.civID}", entry)
+        }
+        if (attacker.isHuman() && defender.isMajorCiv()) {
+            for (observer in gameInfo.civilizations) {
+                if (!observer.isAI() || !observer.isMajorCiv() || observer.isDefeated()) continue
+                if (observer == defender) continue
+                if (observer.knows(attacker) && observer.knows(defender)) {
+                    ChatStore.addChronicleEntry("${observer.civID}>${attacker.civID}", entry)
+                }
+            }
+        }
+        saveChatData()
     }
 
     fun onPeaceMade(a: Civilization, b: Civilization) {
         manager.onEvent(WorldEvent.PeaceMade(a.civID, b.civID))
+        val entry = "Turn ${gameInfo.turns}: ${a.civName} and ${b.civName} signed a peace treaty."
+        if (a.isAI() && b.isHuman()) {
+            ChatStore.addChronicleEntry("${a.civID}>${b.civID}", entry)
+        } else if (b.isAI() && a.isHuman()) {
+            ChatStore.addChronicleEntry("${b.civID}>${a.civID}", entry)
+        }
+        saveChatData()
     }
 
     fun onTradeCompleted(a: Civilization, b: Civilization) {
@@ -481,15 +533,19 @@ class NegotiationSystem(private val gameInfo: GameInfo) {
             previousDraft = previousDraft
         )
         val wordCount = playerText.trim().split(Regex("""\s+""")).size
-        val hasBargainingCue = Regex(
-            """\b(?:offer|trade|give|pay|gold|gpt|per\s+turn|city|cities|luxury|luxuries|resource|pact|alliance|peace|war|embargo|loan|more|less|sweeten|deal|throw\s+in|chuck)\b|\d+""",
-            RegexOption.IGNORE_CASE
-        ).containsMatchIn(playerText)
+        val hasBargainingCue = hasTradeOrBargainingCue(playerText, hasPreviousDraft = previousDraft != null)
+        val isThirdPartyReport = isThirdPartyStatusReport(playerText, knownThirdCivs)
         val isQuestionOrGreeting = playerText.trim().endsWith("?") || Regex(
             """^(?:hi|hello|hey|greetings|how\s+are|what|who|why|where|when|do\s+you|tell\s+me)\b""",
             RegexOption.IGNORE_CASE
         ).containsMatchIn(playerText.trim())
-        val needsSemantic = LlmSettings.semanticParsingEnabled && fastCommitment == null && fastTrade == null && wordCount >= 4 && hasBargainingCue && !isQuestionOrGreeting
+        val needsSemantic = LlmSettings.semanticParsingEnabled &&
+            !isThirdPartyReport &&
+            fastCommitment == null &&
+            fastTrade == null &&
+            wordCount >= 4 &&
+            hasBargainingCue &&
+            !isQuestionOrGreeting
 
         return SemanticTurnContext(
             playerText = playerText,
@@ -536,36 +592,89 @@ class NegotiationSystem(private val gameInfo: GameInfo) {
     ): PreparedChatTurn {
         val pairKey = "${ai.civID}>${human.civID}"
         val facts = NegotiationFacts.build(manager, ai.civID, human.civID)
-        val initialProfile = LeaderProfiles.of(ai, human)
+        val initialProfile = LeaderProfiles.of(ai, human, playerText)
         val tracker = ChatStore.trackerFor(gameInfo.gameId, gameInfo.chatData, pairKey, ::newSession)
-        val tone = tracker.analyze(playerText, initialProfile, facts, gameInfo.turns, semanticHint)
+        val rawTone = tracker.analyze(playerText, initialProfile, facts, gameInfo.turns, semanticHint)
+        val tone = if (rawTone.manipulation == ManipulationSignal.FabricatedClaim && isConditionalFuturePromise(playerText)) {
+            rawTone.copy(manipulation = ManipulationSignal.None, opinionDelta = 0f, promptNote = "")
+        } else rawTone
         val denouncedNow = applyToneOpinionAndConsequences(ai, human, pairKey, tone)
+
+        var deceitCalledOutNotice: String? = null
+        if (ChatStore.hasActiveVerbalBluff(pairKey) && BLUFF_CONFRONTATION_REGEX.containsMatchIn(playerText)) {
+            ChatStore.consumeVerbalBluff(pairKey)
+            val leaderName = ai.nation.leaderName.ifBlank { ai.civName }
+            ChatStore.addChronicleEntry(
+                pairKey,
+                "Turn ${gameInfo.turns}: ${human.civName} confronted $leaderName for bluffing with an unbound verbal promise."
+            )
+            deceitCalledOutNotice = "[Deceit Called Out: You confronted $leaderName for agreeing verbally without signing a binding treaty!]"
+        }
 
         val knownThirdCivs = human.getKnownCivs()
             .filter { it != ai && !it.isDefeated() }
             .map { it.civID }
             .toList()
         val knownConstructions = (ai.gameInfo.ruleset.buildings.keys + ai.gameInfo.ruleset.units.keys).toList()
+        val isThirdPartyReport = isThirdPartyStatusReport(playerText, knownThirdCivs)
 
         val blockDeals = tone.walkedOut ||
             tone.manipulation == ManipulationSignal.FalseOffer ||
             tone.manipulation == ManipulationSignal.FabricatedClaim
 
-        val draft = if (blockDeals) null else (
-            ProposalParser.parse(playerText, human.civID, ai.civID, knownThirdCivs, knownConstructions, gameInfo.turns)
+        val normalizedForParser = normalizeConditionalOfferForParser(playerText)
+        val draft = if (blockDeals || isThirdPartyReport) null else (
+            ProposalParser.parse(normalizedForParser, human.civID, ai.civID, knownThirdCivs, knownConstructions, gameInfo.turns)
                 ?: semanticHint?.let { SemanticNegotiationParser.toDealDraft(it, human.civID, ai.civID, knownThirdCivs, knownConstructions, gameInfo.turns) }
             )
+
+        val persuasion = if (!tone.walkedOut) {
+            val sharedEnemies = ai.getCivsAtWarWith()
+                .filter { it != human && !it.isDefeated() && human.isAtWarWith(it) }
+                .map { it.civName }
+            val personality = ai.getPersonality()
+            val personalityMap = PersonalityValue.entries.associate { it.name to personality[it] }
+            val playerHasConquests = human.cities.any { it.foundingCivObject != null && it.foundingCivObject != human }
+            val diplo = ai.getDiplomacyManager(human)
+            val pCtx = PersuasionContext(
+                aiLeaderName = ai.nation.leaderName.ifBlank { ai.civName },
+                sharedEnemies = sharedEnemies,
+                playerForce = human.getStatForRanking(RankingType.Force).toFloat(),
+                aiForce = ai.getStatForRanking(RankingType.Force).toFloat(),
+                playerHasRecentConquests = playerHasConquests,
+                hasBindingOfferBacking = draft != null,
+                boldWeight = personalityMap["Bold"] ?: personalityMap["DeclareWar"] ?: 5f,
+                loyalWeight = personality[PersonalityValue.Loyal],
+                commerceWeight = personalityMap["Commerce"] ?: personalityMap["Gold"] ?: 5f,
+                diplomacyWeight = personalityMap["Diplomacy"] ?: 5f,
+                afraidOfPlayer = diplo?.relationshipLevel()?.name == "Afraid"
+            )
+            val evaluated = PersuasionEngine.evaluate(playerText, pCtx)
+            if (evaluated.backfired && evaluated.opinionDelta < 0f) {
+                diplo?.addModifier(DiplomaticModifiers.DisrespectfulTone, evaluated.opinionDelta, limit = -100f)
+            } else if (evaluated.bonus > 0f) {
+                ChatStore.addTurnPersuasionBonus(pairKey, gameInfo.turns, evaluated.bonus)
+            }
+            evaluated.takeIf { it.uiNotice != null || it.backfired || it.bonus > 0f }
+        } else null
+
+        val effectiveToneScore = tone.toneScore + ChatStore.currentTurnPersuasionBonus(pairKey, gameInfo.turns)
+
         val proposal = draft?.let { parsed ->
             val evaluator = DealEvaluator(valuator, resolveDifficulty())
             val validator = CommitmentValidator(world)
             ProposalParser.evaluateProposal(
-                parsed, ai.civID, tone.toneScore, validator, manager.allCommitments(), evaluator,
+                parsed, ai.civID, effectiveToneScore, validator, manager.allCommitments(), evaluator,
                 playerTreasury = human.gold, playerGoldPerTurn = human.stats.statsForNextTurn.gold.toInt(), now = gameInfo.turns
             )
         }
 
-        val (classicAssessment, execTrade) = if (!blockDeals && proposal == null) {
-            evaluateClassicTradeProposal(ai, human, pairKey, playerText, tone.toneScore, semanticHint)
+        val hasPreviousDraft = ChatStore.lastTradeDraftFor(pairKey) != null
+        val (classicAssessment, execTrade) = if (
+            !blockDeals && !isThirdPartyReport && proposal == null &&
+            (hasTradeOrBargainingCue(playerText, hasPreviousDraft) || semanticHint != null)
+        ) {
+            evaluateClassicTradeProposal(ai, human, pairKey, playerText, effectiveToneScore, semanticHint)
         } else null to null
 
         val intelReport = if (!blockDeals && proposal == null && classicAssessment == null) {
@@ -573,9 +682,70 @@ class NegotiationSystem(private val gameInfo: GameInfo) {
             evaluateIntelligence(ai, human, playerText, majorThirdCivs)
         } else null
 
-        val updatedProfile = LeaderProfiles.of(ai, human)
+        val updatedProfile = LeaderProfiles.of(ai, human, playerText)
         saveChatData()
-        return PreparedChatTurn(updatedProfile, facts, tone, proposal, classicAssessment, execTrade, intelReport, denouncedNow)
+        return PreparedChatTurn(
+            updatedProfile, facts, tone, proposal, classicAssessment, execTrade,
+            intelReport, denouncedNow, persuasion, deceitCalledOutNotice
+        )
+    }
+
+    fun activeTreatySummary(ai: Civilization, human: Civilization): String {
+        val diplo = ai.getDiplomacyManager(human)
+        val standing = if (ai.isAtWarWith(human)) "At War" else diplo?.relationshipLevel()?.name ?: "Neutral"
+        val items = ArrayList<String>()
+        if (diplo != null) {
+            if (diplo.hasFlag(DiplomacyFlags.DeclarationOfFriendship)) items += "Friendship"
+            if (diplo.diplomaticStatus == DiplomaticStatus.DefensivePact) items += "Defensive Pact"
+            if (diplo.hasOpenBorders) items += "Open Borders"
+            val peaceTurns = diplo.turnsToPeaceTreaty()
+            if (peaceTurns > 0) items += "Peace Treaty (${peaceTurns}t)"
+            if (diplo.hasFlag(DiplomacyFlags.Denunciation)) items += "Denounced"
+        }
+        val activeCommitments = manager.allCommitments().filter {
+            it.status == CommitmentStatus.Active &&
+                ((it.committer == ai.civID && it.beneficiary == human.civID) ||
+                    (it.committer == human.civID && it.beneficiary == ai.civID))
+        }
+        if (activeCommitments.isNotEmpty()) {
+            items += "${activeCommitments.size} Pact${if (activeCommitments.size == 1) "" else "s"}"
+        }
+        return if (items.isEmpty()) "$standing — No active treaties" else "$standing — Active: ${items.joinToString(" | ")}"
+    }
+
+    internal fun buildInstantHybridReply(ai: Civilization, human: Civilization, chipText: String): HybridReplyResult {
+        val prepared = prepareChatTurn(ai, human, chipText, semanticHint = null)
+        val replyText = when {
+            prepared.tone.walkedOut ->
+                "Enough! This audience is over."
+            prepared.proposal is ProposalAssessment.Accepted ->
+                "Very well. Those terms suit ${ai.civName} — confirm the deal card and we shall seal it."
+            prepared.proposal is ProposalAssessment.Counteroffered -> {
+                val terms = prepared.proposal.counterDraft.items.joinToString("; ") { it.describe() }
+                "I will consider it on adjusted terms: $terms. Confirm the card if that is acceptable."
+            }
+            prepared.proposal is ProposalAssessment.Declined ->
+                "I cannot agree to those terms right now."
+            prepared.classicTrade is ClassicTradeAssessment.Accepted ->
+                "A fair exchange. Confirm the trade card and we shall complete it."
+            prepared.classicTrade is ClassicTradeAssessment.Counteroffered -> {
+                val summary = prepared.executableTrade?.let { describeHumanSideTrade(it, human.civName, ai.civName) }
+                    ?: "adjusted terms"
+                "Here are the terms I will accept: $summary. Confirm the trade card if you agree."
+            }
+            prepared.classicTrade is ClassicTradeAssessment.Declined ->
+                "Those terms will not do — ${prepared.classicTrade.reason}."
+            prepared.intelReport != null ->
+                "I have noted your word on ${prepared.intelReport.target}. My court will watch closely."
+            prepared.profile.thirdPartyOpinions.isNotEmpty() && chipText.contains("think of", ignoreCase = true) ->
+                prepared.profile.thirdPartyOpinions.first()
+            else ->
+                ChatSession.inCharacterFallback(prepared.profile, gameInfo.turns, prepared.allowsAgreement)
+        }
+        val session = chatWith(ai, human)
+        session.addLeaderInitiative(replyText)
+        saveChatData()
+        return HybridReplyResult(prepared, replyText)
     }
 
     private fun evaluateIntelligence(
@@ -935,7 +1105,20 @@ class NegotiationSystem(private val gameInfo: GameInfo) {
 
     fun confirmChatDeal(draft: DealDraft): Boolean {
         val proposed = manager.propose(draft) as? ProposalResult.Proposed ?: return false
-        return manager.accept(proposed.dealId, draft.counterparty) == AcceptResult.Activated
+        val activated = manager.accept(proposed.dealId, draft.counterparty) == AcceptResult.Activated
+        if (activated) {
+            val summary = draft.items.joinToString("; ") { it.describe() }
+            val entry = "Turn ${gameInfo.turns}: Sealed binding deal ($summary)."
+            val proposer = gameInfo.civMap[draft.proposer]
+            val counter = gameInfo.civMap[draft.counterparty]
+            if (proposer != null && counter != null) {
+                val aiId = if (proposer.isAI()) proposer.civID else counter.civID
+                val humanId = if (proposer.isHuman()) proposer.civID else counter.civID
+                ChatStore.addChronicleEntry("$aiId>$humanId", entry)
+                saveChatData()
+            }
+        }
+        return activated
     }
 
     /** Records an explicit refusal of an AI's deal proposal so it does not spam the player again soon. */
@@ -951,7 +1134,26 @@ class NegotiationSystem(private val gameInfo: GameInfo) {
     }
 
     fun drainOutboxLinesFor(ai: Civilization, human: Civilization): List<String> {
-        return manager.drainOutboxFor(ai.civID, human.civID).map { msg -> formatOutboxMessage(msg) }
+        val pairKey = "${ai.civID}>${human.civID}"
+        val drained = manager.drainOutboxFor(ai.civID, human.civID)
+        var changed = false
+        for (msg in drained) {
+            val desc = manager.commitment(msg.commitmentId)?.describe() ?: "commitment #${msg.commitmentId}"
+            when (msg.kind) {
+                OutboxKind.PlayerBrokeCommitment -> {
+                    ChatStore.addChronicleEntry(pairKey, "Turn ${gameInfo.turns}: ${human.civName} betrayed their binding promise ($desc).")
+                    ai.getDiplomacyManager(human)?.addModifier(DiplomaticModifiers.CaughtLying, -25f, limit = -100f)
+                    changed = true
+                }
+                OutboxKind.AiBetrayal -> {
+                    ChatStore.addChronicleEntry(pairKey, "Turn ${gameInfo.turns}: ${ai.civName} broke their earlier promise ($desc).")
+                    changed = true
+                }
+                else -> {}
+            }
+        }
+        if (changed) saveChatData()
+        return drained.map { msg -> formatOutboxMessage(msg) }
     }
 
     private fun formatOutboxMessage(msg: OutboxMessage): String {
@@ -968,5 +1170,59 @@ class NegotiationSystem(private val gameInfo: GameInfo) {
         const val SETTLE_PROMISE_DISTANCE = 6
         const val MAX_REFUSALS_PER_TURN = 3
         const val DMZ_VIOLATION_MIN_UNITS = 2
+
+        private val PRIMARY_BARGAINING_REGEX = Regex(
+            """\b(?:offer|trade|give|pay|gold|gpt|per\s+turn|city|cities|luxury|luxuries|resource|open\s+borders|pact|alliance|peace|war|embargo|loan|deal|throw\s+in|chuck|sell|buy|swap|exchange)\b|\d+""",
+            RegexOption.IGNORE_CASE
+        )
+        private val FOLLOWUP_HAGGLE_REGEX = Regex(
+            """\b(?:more|less|sweeten|higher|lower|bump|drop)\b""",
+            RegexOption.IGNORE_CASE
+        )
+        private val IDIOM_MORE_LESS_REGEX = Regex(
+            """\b(?:more\s+than\s+welcome|more\s+or\s+less|no\s+more|once\s+more|never\s+more|even\s+more\s+so|nothing\s+more|little\s+more\s+than)\b""",
+            RegexOption.IGNORE_CASE
+        )
+        private val CONDITIONAL_FUTURE_PROMISE_REGEX = Regex(
+            """\bif\s+you\b.*?\b(?:i|we)\s+(?:will\s+|shall\s+)?(?:promise|swear|pledge|agree|won't|will\s+not|never)\b""",
+            RegexOption.IGNORE_CASE
+        )
+        private val THIRD_PARTY_REPORT_REGEX = Regex(
+            """\b(?:good\s+news|just\s+so\s+you\s+know|for\s+your\s+information|due\s+to\s+having\s+signed|have\s+already\s+agreed|has\s+already\s+agreed|have\s+agreed\s+not\s+to\s+attack|has\s+agreed\s+not\s+to\s+attack|signed\s+a\s+non-aggression\s+pact\s+with)\b""",
+            RegexOption.IGNORE_CASE
+        )
+        private val BLUFF_CONFRONTATION_REGEX = Regex(
+            """\b(?:you\s+lied|you\s+bluffed|you\s+were\s+bluffing|broke\s+your\s+word|empty\s+promise|false\s+promise|liar|you\s+never\s+signed)\b""",
+            RegexOption.IGNORE_CASE
+        )
+
+        fun hasTradeOrBargainingCue(playerText: String, hasPreviousDraft: Boolean): Boolean {
+            val cleaned = playerText.replace(IDIOM_MORE_LESS_REGEX, " ")
+            if (PRIMARY_BARGAINING_REGEX.containsMatchIn(cleaned)) return true
+            return hasPreviousDraft && FOLLOWUP_HAGGLE_REGEX.containsMatchIn(cleaned)
+        }
+
+        fun isConditionalFuturePromise(playerText: String): Boolean =
+            CONDITIONAL_FUTURE_PROMISE_REGEX.containsMatchIn(playerText)
+
+        fun isThirdPartyStatusReport(playerText: String, knownThirdCivs: List<String>): Boolean {
+            if (!THIRD_PARTY_REPORT_REGEX.containsMatchIn(playerText)) return false
+            val lower = playerText.lowercase()
+            return knownThirdCivs.any { lower.contains(it.lowercase()) } ||
+                lower.contains("due to having signed") ||
+                lower.contains("have agreed not to attack")
+        }
+
+        fun normalizeConditionalOfferForParser(playerText: String): String {
+            val match = Regex(
+                """if\s+you\s+(?:give|pay|send)\s+me\s+(\d+)\s+gold.*?\b(?:not\s+to\s+attack|never\s+attack|peace|non-aggression)""",
+                RegexOption.IGNORE_CASE
+            ).find(playerText)
+            if (match != null) {
+                val amount = match.groupValues[1]
+                return "Give me $amount gold and I promise not to attack you."
+            }
+            return playerText
+        }
     }
 }
