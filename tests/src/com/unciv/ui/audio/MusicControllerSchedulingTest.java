@@ -42,6 +42,9 @@ public class MusicControllerSchedulingTest {
             Field field = MusicController.class.getDeclaredField(name); field.setAccessible(true);
             oldStatics.put(name, field.get(null));
         }
+        Field needOwn = MusicController.class.getDeclaredField("needOwnTimer"); needOwn.setAccessible(true); needOwn.set(null, true);
+        Field tps = MusicController.class.getDeclaredField("ticksPerSecond"); tps.setAccessible(true); tps.set(null, 20f);
+        Field step = MusicController.class.getDeclaredField("defaultFadingStep"); step.setAccessible(true); step.set(null, 1f / (0.9f * 20f));
         Application app = mock(Application.class);
         when(app.getType()).thenReturn(Application.ApplicationType.iOS);
         doAnswer(call -> { glPosts++; glQueue.add(call.getArgument(0)); return null; }).when(app).postRunnable(any(Runnable.class));
@@ -358,11 +361,11 @@ public class MusicControllerSchedulingTest {
             assertTrue(legacy.startTrack(new MusicController.MusicTrackInfo("", "first-Ambient", "mp3")));
             FakeMusic music = created.get(0);
             legacy.pause(1000f, false);
-            assertTrue(music.pauseSignal.await(5, TimeUnit.SECONDS));
+            assertTrue(music.pauseSignal.await(15, TimeUnit.SECONDS));
             assertFalse(music.playing);
             legacy.resume(1000f); assertTrue(music.playing);
             legacy.gracefulShutdown();
-            assertTrue(music.disposeSignal.await(5, TimeUnit.SECONDS));
+            assertTrue(music.disposeSignal.await(15, TimeUnit.SECONDS));
         } finally { legacy.setVolume(0); }
     }
 

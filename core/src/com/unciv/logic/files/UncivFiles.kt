@@ -526,7 +526,10 @@ class UncivFiles(
         fun gameInfoToString(game: GameInfo, forceZip: Boolean? = null, updateChecksum: Boolean = false): String {
             game.version = CompatibilityVersion.CURRENT_COMPATIBILITY_VERSION
 
-            if (updateChecksum) game.checksum = game.calculateChecksum()
+            if (updateChecksum) {
+                game.checksum = ""
+                game.checksum = calculateSerializedChecksum(json().toJson(game))
+            }
             val plainJson = json().toJson(game)
 
             return if (forceZip ?: saveZipped) FileConversions.zip(plainJson) else plainJson
