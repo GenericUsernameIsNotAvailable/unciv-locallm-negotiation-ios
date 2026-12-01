@@ -57,6 +57,7 @@
         <symbol>Java_com_unciv_logic_commitments_llm_JniLlamaCppBridge_nativeLoadModel</symbol>
         <symbol>Java_com_unciv_logic_commitments_llm_JniLlamaCppBridge_nativeFreeModel</symbol>
         <symbol>Java_com_unciv_logic_commitments_llm_JniLlamaCppBridge_nativeGetChatTemplate</symbol>
+        <symbol>Java_com_unciv_logic_commitments_llm_JniLlamaCppBridge_nativeGetRuntimeSummary</symbol>
         <symbol>Java_com_unciv_logic_commitments_llm_JniLlamaCppBridge_nativePrePrefill</symbol>
         <symbol>Java_com_unciv_logic_commitments_llm_JniLlamaCppBridge_nativeGenerate</symbol>
         <symbol>Java_com_unciv_logic_commitments_llm_JniLlamaCppBridge_nativeGenerateStream</symbol>

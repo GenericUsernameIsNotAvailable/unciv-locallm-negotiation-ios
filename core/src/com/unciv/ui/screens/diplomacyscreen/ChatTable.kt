@@ -405,6 +405,7 @@ internal class ChatTable(
             latestTurnNotices += "[Unbound Verbal Promise Tracked: $leaderName agreed verbally without signing a formal treaty - they may be bluffing! Ask for a formal deal or call out their deceit later.]" to Color.ORANGE
         }
 
+        modelLabel.setText("AI: ${LlmSettings.statusDescription()}")
         treatyStripLabel.setText(negotiation.activeTreatySummary(aiCiv, humanCiv))
         diplomacyScreen.updateLeftSideTable(aiCiv)
         negotiation.saveChatData()

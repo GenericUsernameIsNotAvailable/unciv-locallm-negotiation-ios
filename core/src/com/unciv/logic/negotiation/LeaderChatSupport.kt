@@ -401,8 +401,13 @@ object LlmSettings {
         val err = lastAutoDownloadError
         return when {
             preferOnDevice && bridge != null && active != null -> {
-                val suffix = if (active.id != preferred.id) "fallback — ★ Default: ${preferred.ollamaTag}" else "ready"
-                "On-Device (${bridge.runtimeName}, ${active.ollamaTag}, $suffix)"
+                val rt = onDeviceBackend.runtimeSummary()
+                val suffix = when {
+                    rt.isNotBlank() -> rt
+                    active.id != preferred.id -> "fallback — ★ Default: ${preferred.ollamaTag}"
+                    else -> "ready"
+                }
+                "On-Device (${active.ollamaTag}, $suffix)"
             }
             preferOnDevice && bridge != null && err != null ->
                 "On-Device (download failed: $err)"

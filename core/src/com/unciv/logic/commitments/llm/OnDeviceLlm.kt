@@ -138,10 +138,11 @@ data class MobileModelSpec(
 interface NativeLlmBridge {
     val runtimeName: String
     val isLoaded: Boolean
-    fun loadModel(modelPath: String, contextSize: Int = 2048, gpuLayers: Int = 99)
+    fun loadModel(modelPath: String, contextSize: Int = 2048, gpuLayers: Int = -1)
     fun unloadModel()
     fun generate(request: LlmRequest): LlmResponse
     fun getChatTemplate(): String = ""
+    fun runtimeSummary(): String = ""
     fun prePrefill(systemPrompt: String) {}
 }
 
@@ -777,6 +778,8 @@ class OnDeviceLlmBackend(
         bridge.generate(request)
     }
 
+    fun runtimeSummary(): String = bridgeProvider()?.runtimeSummary().orEmpty()
+
     fun unload() {
         synchronized(lock) {
             val bridge = bridgeProvider()
@@ -837,6 +840,16 @@ object JniLlamaCppBridge : NativeLlmBridge {
     }
 
     override fun getChatTemplate(): String = cachedChatTemplate
+
+    override fun runtimeSummary(): String {
+        val h = modelHandle
+        if (h == 0L || !libraryLinked) return ""
+        return try {
+            nativeGetRuntimeSummary(h)
+        } catch (_: Throwable) {
+            ""
+        }
+    }
 
     override fun prePrefill(systemPrompt: String) {
         val h = modelHandle
@@ -1012,6 +1025,7 @@ object JniLlamaCppBridge : NativeLlmBridge {
     @JvmStatic private external fun nativeLoadModel(modelPath: String, contextSize: Int, gpuLayers: Int): Long
     @JvmStatic private external fun nativeFreeModel(handle: Long)
     @JvmStatic private external fun nativeGetChatTemplate(handle: Long): String
+    @JvmStatic private external fun nativeGetRuntimeSummary(handle: Long): String
     @JvmStatic private external fun nativePrePrefill(handle: Long, promptPrefix: String, allowPrefixReuse: Boolean)
     @JvmStatic private external fun nativeGenerate(handle: Long, prompt: String, maxTokens: Int, temperature: Float): String
     @JvmStatic private external fun nativeGenerateStream(

@@ -540,6 +540,7 @@ class NegotiationSystem(private val gameInfo: GameInfo) {
             RegexOption.IGNORE_CASE
         ).containsMatchIn(playerText.trim())
         val needsSemantic = LlmSettings.semanticParsingEnabled &&
+            !LlmSettings.isUsingOnDevice() &&
             !isThirdPartyReport &&
             fastCommitment == null &&
             fastTrade == null &&

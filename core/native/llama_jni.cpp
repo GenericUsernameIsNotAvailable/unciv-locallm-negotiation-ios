@@ -1,14 +1,16 @@
-// High-speed JNI bridge connecting JniLlamaCppBridge.kt to llama.cpp on Android (arm64-v8a), iOS (arm64 Metal), and Desktop.
-// v1.3.6 parity:
-// 1. Persistent llama_context across turns with separate decode (P-core) & batch-prefill thread pools (C++11/14 safe)
-// 2. Native chat template query (nativeGetChatTemplate) via llama_model_chat_template
-// 3. Sampler-level thinking suppression via llama_sampler_init_logit_bias (-INFINITY) + output block stripping
-// 4. Safe KV-cache prefix reuse + background pre-prefill (nativePrePrefill) for full-attention models,
-//    and clean llama_memory_clear for hybrid/iSWA models (Gemma 4, LFM2.5, Qwen 3.5)
-// 5. UTF-8-safe live token streaming (nativeGenerateStream) with comprehensive stop markers
+// High-speed JNI bridge connecting JniLlamaCppBridge.kt to llama.cpp on Android (arm64-v8a), iOS (arm64), and Desktop.
+// Universal iOS & Android adaptive runtime:
+// 1. Runtime Metal capability probe on Apple (MTLGPUFamilyApple7 / Metal3 -> GPU offload; pre-Apple7 -> CPU + Accelerate)
+//    with automatic CPU fallback if GPU init fails on memory-constrained devices.
+// 2. Darwin QOS_CLASS_USER_INITIATED promotion so iOS schedules llama.cpp threads on Performance cores (never E-core throttled).
+// 3. RAM-aware context sizing on iOS (1536 on <=4.5 GB devices to stay inside Jetsam limits, 2048 on 6 GB+ devices).
+// 4. Native chat template query, logit-bias thought suppression, hybrid-aware KV prefix reuse + pre-prefill,
+//    UTF-8-safe live token streaming, and runtime speed telemetry.
 #include <jni.h>
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <limits>
 #include <string>
 #include <thread>
@@ -17,6 +19,12 @@
 #ifdef __APPLE__
 #include <TargetConditionals.h>
 #include <sys/sysctl.h>
+#include <pthread/qos.h>
+#include <objc/objc.h>
+#include <objc/runtime.h>
+#include <objc/message.h>
+
+extern "C" id MTLCreateSystemDefaultDevice(void);
 #endif
 
 struct UncivLlamaHolder {
@@ -25,6 +33,9 @@ struct UncivLlamaHolder {
     int contextSize = 2048;
     int nThreadsDecode = 4;
     int nThreadsBatch = 6;
+    int gpuLayersUsed = 0;
+    std::string backendLabel;
+    std::string lastTelemetry;
     std::vector<llama_token> cachedTokens;
 };
 
@@ -34,33 +45,88 @@ static int clampInt(int value, int lo, int hi) {
     return value;
 }
 
-static int computeDecodeThreads() {
 #ifdef __APPLE__
+static void promoteAppleThreadQoS() {
+    // Prevent iOS/macOS power management from pinning inference worker threads to slow Efficiency cores.
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+}
+
+static int applePerformanceCoreCount() {
     int pcores = 0;
     size_t psize = sizeof(pcores);
     if (sysctlbyname("hw.perflevel0.physicalcpu", &pcores, &psize, nullptr, 0) == 0 && pcores > 0) {
-        return clampInt(pcores, 2, 6);
+        return pcores;
     }
+    int phys = 0;
+    size_t physSize = sizeof(phys);
+    if (sysctlbyname("hw.physicalcpu", &phys, &physSize, nullptr, 0) == 0 && phys > 0) {
+        return phys;
+    }
+    return 4;
+}
+
+static uint64_t applePhysicalMemoryBytes() {
+    uint64_t mem = 0;
+    size_t size = sizeof(mem);
+    if (sysctlbyname("hw.memsize", &mem, &size, nullptr, 0) == 0) {
+        return mem;
+    }
+    return 0;
+}
+
+static bool appleDeviceSupportsMetalSimdgroup() {
+    // llama.cpp Metal matrix kernels require simdgroup_reduction, gated on MTLGPUFamilyApple7 (1007, A14/M1+)
+    // or MTLGPUFamilyMetal3 (5001). Pre-Apple7 iOS GPUs (A11/A12/A12X/A12Z/A13) lack this and stall/split on Metal.
+    id device = MTLCreateSystemDefaultDevice();
+    if (!device) return false;
+    bool supported = false;
+    SEL respondsSel = sel_registerName("respondsToSelector:");
+    SEL supportsFamilySel = sel_registerName("supportsFamily:");
+    typedef BOOL (*RespondsFn)(id, SEL, SEL);
+    typedef BOOL (*SupportsFamilyFn)(id, SEL, long);
+    if (reinterpret_cast<RespondsFn>(objc_msgSend)(device, respondsSel, supportsFamilySel)) {
+        SupportsFamilyFn supportsFn = reinterpret_cast<SupportsFamilyFn>(objc_msgSend);
+        supported = (supportsFn(device, supportsFamilySel, 1007L) != NO) ||
+                    (supportsFn(device, supportsFamilySel, 5001L) != NO);
+    }
+    typedef void (*ReleaseFn)(id, SEL);
+    reinterpret_cast<ReleaseFn>(objc_msgSend)(device, sel_registerName("release"));
+    return supported;
+}
 #endif
+
+static int computeDecodeThreads(bool usingGpu) {
+#ifdef __APPLE__
+    int pcores = applePerformanceCoreCount();
+    if (usingGpu) {
+        // GPU handles matrix ops; keep CPU threads light so LibGDX rendering stays smooth.
+        return clampInt(pcores, 2, 4);
+    }
+    return clampInt(pcores, 2, 6);
+#else
+    (void)usingGpu;
     unsigned int hw = std::thread::hardware_concurrency();
     if (hw >= 8) return 4;
     if (hw >= 4) return static_cast<int>(hw);
     return 4;
+#endif
 }
 
-static int computeBatchThreads(int decodeThreads) {
+static int computeBatchThreads(int decodeThreads, bool usingGpu) {
 #ifdef __APPLE__
-    int pcores = 0;
-    size_t psize = sizeof(pcores);
-    if (sysctlbyname("hw.perflevel0.physicalcpu", &pcores, &psize, nullptr, 0) == 0 && pcores > 0) {
-        // Keep iOS batch prefill on P-cores to avoid E-core barrier stalls on A12Z/A14+
-        return clampInt(pcores, 2, 6);
+    int pcores = applePerformanceCoreCount();
+    if (usingGpu) {
+        return clampInt(pcores, 2, 4);
     }
-#endif
+    // Keep iOS CPU batch prefill strictly on P-cores to avoid E-core barrier stalls across all Apple Silicon chips.
+    return clampInt(pcores, 2, 6);
+#else
+    (void)usingGpu;
     unsigned int hw = std::thread::hardware_concurrency();
     if (hw >= 8) return 6;
     if (hw >= 4) return std::max(decodeThreads, static_cast<int>(hw));
     return std::max(decodeThreads, 4);
+#endif
 }
 
 static bool hasStopMarker(const std::string& out, size_t& cutPos) {
@@ -191,6 +257,58 @@ static void addThoughtSuppressionBias(const llama_vocab* vocab, std::vector<llam
     }
 }
 
+static UncivLlamaHolder* tryCreateHolder(const char* path, int ctxLen, int effectiveGpuLayers) {
+    llama_model_params mparams = llama_model_default_params();
+    mparams.n_gpu_layers = effectiveGpuLayers;
+
+    llama_model* model = llama_model_load_from_file(path, mparams);
+    if (!model) return nullptr;
+
+    bool usingGpu = effectiveGpuLayers > 0;
+    int decodeThreads = computeDecodeThreads(usingGpu);
+    int batchThreads = computeBatchThreads(decodeThreads, usingGpu);
+
+    llama_context_params cparams = llama_context_default_params();
+    cparams.n_ctx = ctxLen;
+    cparams.n_batch = ctxLen;
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    cparams.n_ubatch = usingGpu ? 512 : 256;
+#else
+    cparams.n_ubatch = 512;
+#endif
+    cparams.n_threads = decodeThreads;
+    cparams.n_threads_batch = batchThreads;
+    cparams.offload_kqv = usingGpu;
+    cparams.op_offload = usingGpu;
+    cparams.flash_attn_type = usingGpu ? LLAMA_FLASH_ATTN_TYPE_AUTO : LLAMA_FLASH_ATTN_TYPE_DISABLED;
+
+    llama_context* ctx = llama_init_from_model(model, cparams);
+    if (!ctx) {
+        llama_model_free(model);
+        return nullptr;
+    }
+
+    UncivLlamaHolder* holder = new UncivLlamaHolder();
+    holder->model = model;
+    holder->ctx = ctx;
+    holder->contextSize = ctxLen;
+    holder->nThreadsDecode = decodeThreads;
+    holder->nThreadsBatch = batchThreads;
+    holder->gpuLayersUsed = effectiveGpuLayers;
+    char labelBuf[96];
+#ifdef __APPLE__
+    if (usingGpu) {
+        std::snprintf(labelBuf, sizeof(labelBuf), "Metal GPU (%dT)", decodeThreads);
+    } else {
+        std::snprintf(labelBuf, sizeof(labelBuf), "CPU+Accelerate (%dP)", decodeThreads);
+    }
+#else
+    std::snprintf(labelBuf, sizeof(labelBuf), "CPU (%d/%dT)", decodeThreads, batchThreads);
+#endif
+    holder->backendLabel = labelBuf;
+    return holder;
+}
+
 static std::string runGeneration(
     JNIEnv* env,
     UncivLlamaHolder* holder,
@@ -202,12 +320,16 @@ static std::string runGeneration(
     jobject tokenSinkObj
 ) {
     if (!holder || !holder->model || !holder->ctx) return "";
+#ifdef __APPLE__
+    promoteAppleThreadQoS();
+#endif
 
+    const auto tStart = std::chrono::steady_clock::now();
     const llama_vocab* vocab = llama_model_get_vocab(holder->model);
     std::vector<llama_token> tokens;
     if (!tokenizeText(vocab, prompt, tokens)) return "";
 
-    const int tokenCap = (maxTokens > 0 && maxTokens <= 1024) ? maxTokens : 140;
+    const int tokenCap = (maxTokens > 0 && maxTokens <= 1024) ? maxTokens : 128;
     if (static_cast<int>(tokens.size()) + tokenCap + 16 > holder->contextSize) {
         int maxPromptTokens = std::max(128, holder->contextSize - tokenCap - 16);
         if (static_cast<int>(tokens.size()) > maxPromptTokens) {
@@ -240,14 +362,16 @@ static std::string runGeneration(
         holder->cachedTokens.clear();
     }
 
+    const int32_t promptEvalCount = static_cast<int32_t>(tokens.size() - commonPrefix);
     llama_batch fullBatch = llama_batch_get_one(
         tokens.data() + commonPrefix,
-        static_cast<int32_t>(tokens.size() - commonPrefix)
+        promptEvalCount
     );
     if (llama_decode(ctx, fullBatch) != 0) {
         holder->cachedTokens.clear();
         return "";
     }
+    const auto tAfterPrefill = std::chrono::steady_clock::now();
 
     auto sparams = llama_sampler_chain_default_params();
     llama_sampler* smpl = llama_sampler_chain_init(sparams);
@@ -283,6 +407,10 @@ static std::string runGeneration(
         if (sinkClass != nullptr) {
             onTokenMethod = env->GetMethodID(sinkClass, "onToken", "(Ljava/lang/String;)V");
             env->DeleteLocalRef(sinkClass);
+            if (env->ExceptionCheck()) {
+                env->ExceptionClear();
+                onTokenMethod = nullptr;
+            }
         }
     }
 
@@ -291,10 +419,12 @@ static std::string runGeneration(
     std::string pendingUtf8;
     pendingUtf8.reserve(64);
     bool inHiddenBlock = false;
+    int generatedTokens = 0;
 
     for (int i = 0; i < tokenCap; ++i) {
         llama_token id = llama_sampler_sample(smpl, ctx, -1);
         if (llama_vocab_is_eog(vocab, id)) break;
+        ++generatedTokens;
 
         char buf[256];
         int n = llama_token_to_piece(vocab, id, buf, sizeof(buf), 0, true);
@@ -322,7 +452,8 @@ static std::string runGeneration(
                 if (!inHiddenBlock && !pendingUtf8.empty()) {
                     size_t safeLen = validUtf8PrefixLength(pendingUtf8);
                     size_t ltPos = pendingUtf8.find('<');
-                    if (ltPos != std::string::npos && ltPos < safeLen) {
+                    // Only hold back a potential partial control tag (<|im_end|>, etc.); flush if > 20 chars after '<'.
+                    if (ltPos != std::string::npos && ltPos < safeLen && (pendingUtf8.size() - ltPos) < 20) {
                         safeLen = ltPos;
                     }
                     if (safeLen > 0) {
@@ -353,6 +484,17 @@ static std::string runGeneration(
 
     llama_sampler_free(smpl);
 
+    const auto tEnd = std::chrono::steady_clock::now();
+    const double prefillSec = std::chrono::duration<double>(tAfterPrefill - tStart).count();
+    const double decodeSec = std::chrono::duration<double>(tEnd - tAfterPrefill).count();
+    const double tps = (decodeSec > 0.001 && generatedTokens > 0) ? (generatedTokens / decodeSec) : 0.0;
+    char teleBuf[128];
+    std::snprintf(
+        teleBuf, sizeof(teleBuf), "%s | prefill %.1fs (%dt) | %.1f tok/s",
+        holder->backendLabel.c_str(), prefillSec, promptEvalCount, tps
+    );
+    holder->lastTelemetry = teleBuf;
+
     if (allowPrefixReuse) {
         if (llama_memory_seq_rm(mem, 0, static_cast<llama_pos>(tokens.size()), -1)) {
             holder->cachedTokens = tokens;
@@ -379,44 +521,41 @@ JNIEXPORT jlong JNICALL
 Java_com_unciv_logic_commitments_llm_JniLlamaCppBridge_nativeLoadModel(
     JNIEnv* env, jclass, jstring modelPathJ, jint contextSize, jint gpuLayers
 ) {
+#ifdef __APPLE__
+    promoteAppleThreadQoS();
+#endif
     llama_backend_init();
     const char* path = env->GetStringUTFChars(modelPathJ, nullptr);
-    llama_model_params mparams = llama_model_default_params();
-#ifdef __APPLE__
-    mparams.n_gpu_layers = gpuLayers > 0 ? gpuLayers : 99;
-#else
-    mparams.n_gpu_layers = gpuLayers;
-#endif
-    llama_model* model = llama_model_load_from_file(path, mparams);
-    env->ReleaseStringUTFChars(modelPathJ, path);
-    if (!model) return 0;
 
     int ctxLen = contextSize > 0 ? contextSize : 2048;
-    int decodeThreads = computeDecodeThreads();
-    int batchThreads = computeBatchThreads(decodeThreads);
-
-    llama_context_params cparams = llama_context_default_params();
-    cparams.n_ctx = ctxLen;
-    cparams.n_batch = ctxLen;
 #if defined(__APPLE__) && TARGET_OS_IPHONE
-    cparams.n_ubatch = 256;
-#else
-    cparams.n_ubatch = 512;
-#endif
-    cparams.n_threads = decodeThreads;
-    cparams.n_threads_batch = batchThreads;
-
-    llama_context* ctx = llama_init_from_model(model, cparams);
-    if (!ctx) {
-        llama_model_free(model);
-        return 0;
+    const uint64_t memBytes = applePhysicalMemoryBytes();
+    if (memBytes > 0 && memBytes <= (4600ULL * 1024ULL * 1024ULL) && ctxLen > 1536) {
+        ctxLen = 1536; // Reduce KV-cache footprint on 4 GB iOS devices to stay well below Jetsam limits
     }
-    UncivLlamaHolder* holder = new UncivLlamaHolder();
-    holder->model = model;
-    holder->ctx = ctx;
-    holder->contextSize = ctxLen;
-    holder->nThreadsDecode = decodeThreads;
-    holder->nThreadsBatch = batchThreads;
+#endif
+
+    int desiredGpuLayers = 0;
+#ifdef __APPLE__
+    if (gpuLayers < 0) {
+        // Universal Apple auto-detection: Metal on Apple7+ / Metal3 (A14/M1+), CPU+Accelerate on pre-Apple7 (A11-A13).
+        desiredGpuLayers = appleDeviceSupportsMetalSimdgroup() ? 99 : 0;
+    } else if (gpuLayers > 0) {
+        desiredGpuLayers = appleDeviceSupportsMetalSimdgroup() ? gpuLayers : 0;
+    } else {
+        desiredGpuLayers = 0;
+    }
+#else
+    desiredGpuLayers = gpuLayers > 0 ? gpuLayers : 0;
+#endif
+
+    UncivLlamaHolder* holder = tryCreateHolder(path, ctxLen, desiredGpuLayers);
+    if (!holder && desiredGpuLayers > 0) {
+        // Automatic fallback to CPU+Accelerate if Metal allocation fails under tight iOS memory pressure.
+        holder = tryCreateHolder(path, ctxLen, 0);
+    }
+
+    env->ReleaseStringUTFChars(modelPathJ, path);
     return reinterpret_cast<jlong>(holder);
 }
 
@@ -441,12 +580,25 @@ Java_com_unciv_logic_commitments_llm_JniLlamaCppBridge_nativeGetChatTemplate(
     return env->NewStringUTF(tmpl ? tmpl : "");
 }
 
+JNIEXPORT jstring JNICALL
+Java_com_unciv_logic_commitments_llm_JniLlamaCppBridge_nativeGetRuntimeSummary(
+    JNIEnv* env, jclass, jlong handle
+) {
+    UncivLlamaHolder* holder = reinterpret_cast<UncivLlamaHolder*>(handle);
+    if (!holder) return env->NewStringUTF("");
+    const std::string& summary = holder->lastTelemetry.empty() ? holder->backendLabel : holder->lastTelemetry;
+    return env->NewStringUTF(summary.c_str());
+}
+
 JNIEXPORT void JNICALL
 Java_com_unciv_logic_commitments_llm_JniLlamaCppBridge_nativePrePrefill(
     JNIEnv* env, jclass, jlong handle, jstring promptPrefixJ, jboolean allowPrefixReuse
 ) {
     UncivLlamaHolder* holder = reinterpret_cast<UncivLlamaHolder*>(handle);
     if (!holder || !holder->model || !holder->ctx || !allowPrefixReuse) return;
+#ifdef __APPLE__
+    promoteAppleThreadQoS();
+#endif
 
     const char* prefixChars = env->GetStringUTFChars(promptPrefixJ, nullptr);
     std::string prefix(prefixChars);
